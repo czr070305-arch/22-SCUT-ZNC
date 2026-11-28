@@ -83,6 +83,7 @@ extern int g_exit_active;
 extern int g_exit_x;
 extern int g_exit_hits;
 extern int g_island_on;         /* ÊÇ·ñ´¦ÓÚ»·µº¹ý³ÌÖÐ */
+extern int g_island_frames;     /* Frames since island entry */
 extern int g_island_side;       /* »·µº×ßµÄÊÇÄÄÒ»²à */
 extern int g_fork_rows;         /* ±¾Ö¡"Ö÷Ïß¼ÌÐø+·ÖÖ§"µÄÐÐÊý£¨µ÷ÊÔÓÃ£© */
 extern int g_isle_rows;         /* ±¾Ö¡"Á½²à¼Ð»÷"µÄÐÐÊý£¨µ÷ÊÔÓÃ£© */
@@ -180,6 +181,17 @@ int  track_ref_x(int y);                        /* Ä³ÐÐµÄ"²Î¿¼ x"£¨ÎÞÐ§ÐÐÓÃÍâÍÆ£
 /* vision_element.c */
 void elem_reset(void);                          /* ×´Ì¬ÇåÁã£¨³õÊ¼»¯ / ÇÐÍ¼Ê±ÓÃ£© */
 void elem_update(void);                         /* Ã¿Ö¡ÔªËØÅÐ¶¨ + ×´Ì¬»ú */
+
+/* --------------------------------------------------------------------------
+ * »·µºÍË³ö£¨¿ØÖÆ²ã -> ÊÓ¾õ£©
+ * --------------------------------------------------------------------------
+ * »·µºÊ²Ã´Ê±ºòËã"×ªÍêÒ»È¦"ÊÇ¹ßÐÔÎÊÌâ£¬Í¼Ïñ¿´²»¼û×Ô¼ºÈÆÁË¶à¾Ã¡£
+ * ËùÒÔ³öµºÅÐ¶¨·ÅÔÚ¿ØÖÆ²ã£¨algorithm/island.c£¬ÓÃÍÓÂÝ yaw£©¡£
+ * ¿ØÖÆ²ãÅÐÍêºóµ÷Õâ¸öº¯Êý£¬ÊÓ¾õÁ¢¿ÌÇåµô g_island_on ºÍÒ§Ïß×´Ì¬£¬
+ * Ôçµã½»»ØÕý³£Ñ²Ïß ¡ª¡ª ²»µÈÊÓ¾õ×Ô¼ºµÄÖ¡¼ÆÊý¶µµ×¡£
+ *
+ * Ð§¹ûµÈÍ¬ÓÚ×ÔÈ»×ßµ½ CFG_ISLAND_MAX_FRAME ³¬Ê±£¬µ«Á¢¿ÌÉúÐ§¡£ */
+void vision_island_exit(void);
 
 /* vision_display.c */
 void disp_init(void);                           /* ÆÁÄ»³õÊ¼»¯£¨TFT180 »ò OLED£© */

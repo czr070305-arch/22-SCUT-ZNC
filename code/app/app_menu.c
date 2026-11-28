@@ -10,6 +10,7 @@
 #include "task_capture.h"
 #include "task_track.h"
 #include "task_vofa.h"
+#include "task_imu.h"
 #include "algorithm/chassis.h"
 #include "algorithm/ctrl.h"
 
@@ -64,17 +65,17 @@ static const menu_item_struct menu_main_items[] =
 {
     {"TASK TEST",   PAGE_TASK},
     {"PID / FLASH", PAGE_PARAM},
-    {"ABOUT",       PAGE_ABOUT},
 };
 #define MENU_MAIN_COUNT     (sizeof(menu_main_items) / sizeof(menu_main_items[0]))
 
 //任务列表目录
 static const menu_item_struct menu_task_items[] =
 {
+    {"TRACK",       PAGE_TASK_TRACK},
+    {"IMU TEST",    PAGE_TASK_IMU},
     {"MOTOR TEST",  PAGE_TASK_MOTOR},
     {"RAW CAM",     PAGE_TASK_RAW},
     {"CAPTURE",     PAGE_TASK_CAPTURE},
-    {"TRACK",       PAGE_TASK_TRACK},
 };
 #define MENU_TASK_COUNT     (sizeof(menu_task_items) / sizeof(menu_task_items[0]))
 
@@ -95,10 +96,11 @@ typedef struct
 
 static const page_ops_struct task_page_ops[] =
 {
+    {PAGE_TASK_TRACK,   task_track_show,   task_track_key,   task_track_run,   task_track_leave,   1, PAGE_TASK},
     {PAGE_TASK_MOTOR,   task_motor_show,   task_motor_key,   task_motor_run,   task_motor_leave,   1, PAGE_TASK},
     {PAGE_TASK_RAW,     task_raw_show,     task_raw_key,     task_raw_run,     task_raw_leave,     1, PAGE_TASK},
     {PAGE_TASK_CAPTURE, task_capture_show, task_capture_key, task_capture_run, task_capture_leave, 1, PAGE_TASK},
-    {PAGE_TASK_TRACK,   task_track_show,   task_track_key,   task_track_run,   task_track_leave,   1, PAGE_TASK},
+    {PAGE_TASK_IMU,     task_imu_show,     task_imu_key,     task_imu_run,     task_imu_leave,     1, PAGE_TASK},
     {PAGE_PARAM,        task_flash_show,   task_flash_key,   task_flash_run,   task_flash_leave,   1, PAGE_MAIN},
 };
 #define TASK_PAGE_COUNT     (sizeof(task_page_ops) / sizeof(task_page_ops[0]))
@@ -347,6 +349,7 @@ static void menu_keycut(key_id_enum id)
         case PAGE_TASK_CAPTURE:
         case PAGE_TASK_RAW:
         case PAGE_TASK_TRACK:
+        case PAGE_TASK_IMU:
         case PAGE_PARAM:
         {
             //查当前页面编号去查任务表,将查到的表项的地址存进ops
@@ -381,8 +384,13 @@ static void menu_keycut(key_id_enum id)
 void app_menu_init(void)
 {
     led_init();
-    hw_key_init();                              //按键是菜单的输入
-    flash_param_load();                         //从Flash读参数, 读不到就用默认值
+    hw_key_init();
+
+    /* flash_param_load() 已挪到 main.c，在 hw_imu_init() 之前:
+     *   IMU 初始化时要用 Flash 里的零偏，比这里早。
+     * 这里不能再调一次 —— load 里会 param_set_default() 覆盖 g_param,
+     * 把 hw_imu_init 刚读进 s_bias 的零偏跟 g_param 对不上。 */
+
     chassis_init();                             //初始化底盘: 电机 + 编码器 + 启动速度环节拍
     ctrl_init();                                //循迹控制层: 转向环 + 巡航速度
     ui_hardware_init();                         //屏幕初始化(内部有长延时, 只能调用一次)
@@ -397,7 +405,57 @@ void app_menu_init(void)
     menu_last_id = (uint8)hw_key_get();         //记下当前按键, 避免开机就触发一次
 }
 
+#define MENU_DBG_KEY        (1)
+
+#if (MENU_DBG_KEY)
+/* [KEY DEBUG] 8=? only when unreadable; name is the fixed code */
+static const char *const menu_dbg_name[8] =
+{
+    "S2", "MID", "RIGHT", "S1", "UP", "DOWN", "LEFT", "--"
+};
+
+static void menu_dbg_key(void)
+{
+    static uint8 s_last   = 0xFF;
+    static uint8 s_inited = 0;
+
+    uint8 a0, a1, a2, bits, fix;
+    const char *nm;
+    char  buf[20];
+    uint8 n;
+
+    a0 = gpio_get_level(KEY_A0_PIN) ? 1 : 0;
+    a1 = gpio_get_level(KEY_A1_PIN) ? 1 : 0;
+    a2 = gpio_get_level(KEY_A2_PIN) ? 1 : 0;
+    bits = (uint8)(a0 | (a1 << 1) | (a2 << 2));
+    fix  = hw_key_raw_read();
+
+    if (s_inited && (bits == s_last)) { return; }
+    s_last   = bits;
+    s_inited = 1;
+
+    nm = (fix < 8) ? menu_dbg_name[fix] : "--";
+    n  = 0;
+    buf[n ++] = 'A';
+    buf[n ++] = ':';
+    buf[n ++] = (char)('0' + a2);
+    buf[n ++] = (char)('0' + a1);
+    buf[n ++] = (char)('0' + a0);
+    buf[n ++] = ' ';
+    buf[n ++] = 'K';
+    buf[n ++] = ':';
+    while ((*nm != 0) && (n < 18)) { buf[n ++] = *nm ++; }
+    while (n < 16) { buf[n ++] = ' '; }
+    buf[n] = 0;
+
+    tft180_set_font(TFT180_6X8_FONT);
+    tft180_set_color(UI_PEN, UI_BG);
+    tft180_show_string(0, 144, buf);
+    tft180_set_font(TFT180_8X16_FONT);
+}
+#endif
 //菜单主循环: 刷新当前页
+
 void app_menu_run(void)
 {
     uint8 id;
@@ -405,6 +463,10 @@ void app_menu_run(void)
     system_delay_ms(1);                 //固定1ms节拍
     ui_tick_step();                     //软毫秒+1
     vofa_run();                         //VOFA+ 上位机服务, 不占页面
+
+#if (MENU_DBG_KEY)
+    menu_dbg_key();
+#endif
 
     id = (uint8)hw_key_get();           //读按键
 

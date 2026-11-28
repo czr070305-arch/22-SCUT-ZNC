@@ -1195,7 +1195,9 @@ void track_steer(void)
      * 前馈通道，这里折算成误差偏置直接加进 err：KP 在 2.5~7 之间时，
      * 60px 大约相当于 base 的 15~20% 差速，正好够把车拐进环。
      * 只在环岛状态里加，一判出岛立刻归零。 */
-    if (g_island_on && !g_exit_active) {
+    /* Only during the entry window -- see CFG_ISLE_PUSH_FRAMES. */
+    if (g_island_on && !g_exit_active &&
+        (g_island_frames < CFG_ISLE_PUSH_FRAMES)) {
         err += (float)g_island_side * CFG_ISLE_ERR_PUSH;
     }
 

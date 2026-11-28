@@ -14,6 +14,7 @@ typedef enum
     PAGE_TASK_RAW,          //摄像头原画面(调镜头/曝光)
     PAGE_TASK_CAPTURE,      //图像采集(传PC做训练集)
     PAGE_TASK_TRACK,        //循迹调试(上车跑, 含视觉画面)
+    PAGE_TASK_ANGLE,        //角度环测试页
     PAGE_PARAM,             //PID参数(Flash保存)
     PAGE_ABOUT,             //关于
     PAGE_MAX

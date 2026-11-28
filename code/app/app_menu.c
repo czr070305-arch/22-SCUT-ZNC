@@ -11,6 +11,7 @@
 #include "task_track.h"
 #include "task_vofa.h"
 #include "task_imu.h"
+#include "task_angle.h"
 #include "algorithm/chassis.h"
 #include "algorithm/ctrl.h"
 
@@ -76,6 +77,7 @@ static const menu_item_struct menu_task_items[] =
     {"MOTOR TEST",  PAGE_TASK_MOTOR},
     {"RAW CAM",     PAGE_TASK_RAW},
     {"CAPTURE",     PAGE_TASK_CAPTURE},
+    {"ANGLE PID",   PAGE_TASK_ANGLE},
 };
 #define MENU_TASK_COUNT     (sizeof(menu_task_items) / sizeof(menu_task_items[0]))
 
@@ -101,6 +103,7 @@ static const page_ops_struct task_page_ops[] =
     {PAGE_TASK_RAW,     task_raw_show,     task_raw_key,     task_raw_run,     task_raw_leave,     1, PAGE_TASK},
     {PAGE_TASK_CAPTURE, task_capture_show, task_capture_key, task_capture_run, task_capture_leave, 1, PAGE_TASK},
     {PAGE_TASK_IMU,     task_imu_show,     task_imu_key,     task_imu_run,     task_imu_leave,     1, PAGE_TASK},
+    {PAGE_TASK_ANGLE,   task_angle_show,  task_angle_key,   task_angle_run,  task_angle_leave,   1, PAGE_TASK},
     {PAGE_PARAM,        task_flash_show,   task_flash_key,   task_flash_run,   task_flash_leave,   1, PAGE_MAIN},
 };
 #define TASK_PAGE_COUNT     (sizeof(task_page_ops) / sizeof(task_page_ops[0]))
@@ -349,6 +352,7 @@ static void menu_keycut(key_id_enum id)
         case PAGE_TASK_CAPTURE:
         case PAGE_TASK_RAW:
         case PAGE_TASK_TRACK:
+        case PAGE_TASK_ANGLE:
         case PAGE_TASK_IMU:
         case PAGE_PARAM:
         {

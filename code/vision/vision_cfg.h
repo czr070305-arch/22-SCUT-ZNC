@@ -271,7 +271,7 @@
  * 为什么松开：环岛里车贴着一条边走时，prefer_side 会持续把它往内侧拽，
  * 导致 err 常年 80px+。松开后爬线只认"离上一帧最近的那条"，姿态自然。
  * 出岛时外侧直线一旦进入视野，爬线的连续性会自己接上去。 */
-#define CFG_ISLE_BITE_FRAMES   (150)
+#define CFG_ISLE_BITE_FRAMES   (40)
 #define CFG_EXIT_TOL           (10)      /* 接管后起点容差（vision_track.c 用） */
 #define CFG_EXIT_STABLE        (3)
 #define CFG_EXIT_GRACE         (12)

@@ -21,7 +21,7 @@
 #define ISLAND_ENTER_DEG        (30.0f)
 
 /* 二级：出岛判据。车头回到入环前的朝向 ±10° 以内算转满一圈。*/
-#define ISLAND_EXIT_DEG         (20.0f)
+#define ISLAND_EXIT_DEG         (25.0f)
 
 /* 三级：控制层超时兜底（毫秒）。 */
 #define ISLAND_TIMEOUT_MS       (12000u)
@@ -69,10 +69,6 @@
  * 正常直道约在 90~100。55 的窗口能放行正常直道，拦住边缘线。 */
 #define ISLAND_HANDOFF_CX       (55)
 
-/* AFTER 最长撑多久（毫秒）。门禁一直不通过时的兜底，
- * 防止车在出口区域无限往前开。 */
-#define ISLAND_AFTER_MAX_MS     (1600u)
-
 /* 渐变交接时长（毫秒）。
  * 这段时间内 yaw 权重从 1 线性降到 0，视觉平滑接管。
  * 为什么需要：即使门禁通过，视觉给的第一帧也可能偏差较大，
@@ -80,29 +76,41 @@
 #define ISLAND_HANDOFF_MS       (300u)
 
 /* --------------------------------------------------------------------------
- * 出岛动作（ALTERED 2026-11-26：学学长 CMD_AFTER）
+ * 出岛动作（2026-11-28 第三版：纯角度收敛驱动）
  * --------------------------------------------------------------------------
  * 问题：出岛瞬间如果立刻交回视觉，视觉看到的是环岛出口的弧线，
  *       err 指向弧线方向，车会跟着甩出去。
  *
- * 学长的做法（moto.c:340-347 CMD_AFTER）：
- *   出岛后用 yaw 闭环把车头拉回入环前的朝向，直行穿出出口区域，
- *   完全不看视觉。150 个控制周期后才交回。
+ * 做法：出岛后用 yaw 角度环把车头拉回"入环前的朝向"，
+ *       车头一回到入环朝向附近就立刻交回视觉巡线。
  *
- * 我们照做，但加两处改进：
- *   1) 末尾 100ms 线性衰减，避免交回视觉时 turn 从满值跳到视觉值
- *   2) 整个环岛阶段降速，不只出岛
+ * 与上一版的区别：
+ *   上一版还有"最短跑满 ISLAND_AFTER_MS"这道闸，
+ *   车头早就对准了还要空等，白白消耗出口段距离。
+ *   现在没有任何最短时长，纯靠角度收敛决定。
  * -------------------------------------------------------------------------- */
 
-/* AFTER 阶段持续时间（毫秒）。
- * 要够车穿过出口区域（约 0.3~0.5 米）。
- * 学长用 150 个 1kHz 周期 = 150ms，我们用 250ms 更稳。 */
-#define ISLAND_AFTER_MS         (1000u)
+/* AFTER 最长持续时间（毫秒）。
+ *
+ * 只作兜底：角度一直收敛不了时强制交接，
+ * 防止车在出口区域无限往前开。 */
+#define ISLAND_AFTER_MAX_MS     (1000u)
 
-/* AFTER 阶段末尾与视觉交接的衰减时长（毫秒）。
- * 这段时间里 yaw 转向量线性衰减到 0，视觉 err 平滑接管。
- * 必须 < ISLAND_AFTER_MS。 */
-#define ISLAND_AFTER_BLEND_MS   (150u)
+/* ---- AFTER 收敛判据 ----
+ *
+ * 出岛动作的退出条件：车头真正回到入环朝向。
+ *   |delta| 连续 SETTLE_MS 都小于 SETTLE_DEG  ->  交回视觉巡线
+ *
+ * 为什么是 3 度 / 100ms：
+ *   3 度对应横向偏差约 1/20 个环岛直径，视觉接手能轻松修；
+ *   100ms 是 25 个控制周期，排除"恰好扫过 0 度"的瞬时帧。
+ *
+ * 调这两个值的作用：
+ *   SETTLE_DEG 调小 -> 出岛更严格、车更正，但可能迟迟不收敛，
+ *                      最后由 ISLAND_AFTER_MAX_MS 强制交接
+ *   SETTLE_MS  调小 -> 交接更急，可能带着残余角度交回 */
+#define ISLAND_AFTER_SETTLE_DEG (3.0f)
+#define ISLAND_AFTER_SETTLE_MS  (100u)
 
 /* yaw 锁定的比例增益（RPM / 度）。*/
 #define ISLAND_AFTER_KP         (30.0f)
@@ -140,7 +148,21 @@
  * 150 * 5 = 750 RPM 是积分单独能贡献的最大值，
  * 加上 P 项后容易被 turn_lim(1500) 截断，所以不要太大。
  * 太小则防不住稳态误差。5 是折中。 */
-#define ISLAND_AFTER_INT_MAX    (5.0f)
+#define ISLAND_AFTER_INT_MAX    (0.0f)
+
+/* ---- AFTER 阶段的微分项（2026-11-28 新增）----
+ *
+ * 单位：RPM / (度 / 控制周期)。
+ *
+ * 为什么微分不除以 dt：
+ *   控制周期固定 4ms，除以 0.004 等于把角度量化噪声放大约 250 倍，
+ *   4ms 内的正常抖动会直接变成满舵。不除 dt 时 Kd 的物理意义是
+ *   "每周期角度变化 1 度产生多少 RPM"，固定周期下依然良定义，
+ *   数值也小得多、好调。
+ *
+ * 默认 0：先靠 P 收敛，需要抑制超调时再往上加。
+ * 测试页（ISLAND_ST_TEST）调出的 Kd 直接搬到这里。 */
+#define ISLAND_AFTER_KD         (0.0f)
 
 /* yaw 方向 -> turn 符号的对应关系。
  *   1) yaw 方向  见 task_imu.h 第 16 行:  (右- 左+)
@@ -157,7 +179,7 @@
  * 学长：cmd_go_circle != NONE 时降到 1500/2000 = 75%。
  * 我们分两档：环内慢一点看得清线，出岛稍快一点冲出去。 */
 #define ISLAND_SPEED_RUNNING    (1.0f)
-#define ISLAND_SPEED_AFTER      (0.88f)
+#define ISLAND_SPEED_AFTER      (0.8f)
 
 //==================== 接口 ====================
 
@@ -197,6 +219,7 @@ typedef enum
     ISLAND_ST_RUNNING = 1,    /* 环内，视觉巡线 */
     ISLAND_ST_AFTER   = 2,    /* 出岛中，yaw 锁朝向（学学长 CMD_AFTER） */
     ISLAND_ST_HANDOFF = 3,    /* 交接中：yaw 权重从 1 降到 0，视觉平滑接管 */
+    ISLAND_ST_TEST    = 4,    /* 角度环测试页专用，不影响实车运行 */
 } island_state_enum;
 
 island_state_enum island_get_state(void);
@@ -244,5 +267,48 @@ float island_get_turn_blend(float *yaw_turn);
  *   出岛 yaw 锁朝向时也要低速，否则 P 控制来不及收敛。
  *   学长同样做法（1500/2000 = 75%）。 */
 float island_get_speed_scale(void);
+
+/* ==========================================================================
+ * 角度环测试台（ISLAND_ST_TEST）
+ * ==========================================================================
+ *
+ * 为什么要在 island.c 里做，而不是在测试页自己写一个 PID：
+ *   出岛角度环的真实执行位置是 ctrl_tick()/TIM7 中断，周期 4ms。
+ *   测试页若在主循环里按 20ms 跑一份"看起来一样"的代码，
+ *   调出来的 Kp 搬到出岛时会因为周期差 5 倍而完全不准。
+ *   所以测试台走 island_tick() 同一条链路，参数可直接搬去出岛。
+ *
+ * 与 AFTER 的区别只有三点：
+ *   1) 参数不读 ISLAND_AFTER_KP/KI/KD，改读测试页调的那一组
+ *   2) 有最短时间但不是"收敛才退出"——由测试页随时结束
+ *   3) 速度缩放用测试页自己的基础速度，不乘 ISLAND_SPEED_AFTER
+ */
+
+/* 进入测试。target_deg 是相对"当前车头朝向"的目标偏差：
+ *   0    = 保持当前朝向（抗扰动测试）
+ *   90   = 转到左侧 90 度并锁住（阶跃测试）
+ * 进入时会把当前 yaw 记为新零点。 */
+void island_test_enter(float target_deg);
+
+/* 退出测试，回到 IDLE。 */
+void island_test_exit(void);
+
+/* 是否正在测试中 */
+uint8 island_test_active(void);
+
+/* 每周期更新测试参数。可在测试运行中随时改，下一周期生效。
+ *   kp/ki/kd  ：角度环增益（ki 的积分量单位是 度*秒，kd 见 ISLAND_AFTER_KD 注释）
+ *   base_rpm  ：巡航基础速度
+ *   target_deg：目标角度偏差 */
+void island_test_set_param(float kp, float ki, float kd,
+                          float base_rpm, float target_deg);
+
+/* 读数，给测试页显示 */
+/* 当前残差（度）：目标角度 - 当前相对角度 */
+float island_test_get_error(void);
+/* 测试开始至今的毫秒数 */
+uint32 island_test_get_elapsed_ms(void);
+/* 收敛标志：|误差| 曾进入过 3 度以内就置 1，一直保持 */
+uint8 island_test_is_settled(void);
 
 #endif /* _ISLAND_H_ */

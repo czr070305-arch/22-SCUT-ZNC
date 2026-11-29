@@ -36,6 +36,23 @@ int   g_lost_cnt = 0;
 /* 分段拟合结果（2026-11-20） */
 
 static int s_prev_bottom = -1;          /* 上一帧底部跟踪点（跨帧先验） */
+
+/* 丢线自愈：连续多少帧完全找不到起点。
+ *
+ * 为什么需要：
+ *   track_build() 用 s_prev_bottom 当起点参考，而它只在"成功"时才更新。
+ *   一旦丢线时车头偏到一边，旧参考点就永远对不上真正的底部白线，
+ *   CFG_START_TOL(=55px) 会把所有候选全部拒绝 —— 视觉彻底失明，
+ *   只有复位才能恢复（复位把 s_prev_bottom 清回 -1）。
+ *
+ * 做法：连续 REF_LOST_FRAMES 帧（50fps 约 0.4s）找不到起点，
+ *   就丢掉这个过期参考、退回画面中心重新找。
+ *
+ * 注意这里【不】重置 g_lost_cnt / ctrl 的丢线计时：
+ *   那两项是"真的失明就停车"的安全保护，不能被自愈机制绕过，
+ *   否则车会一直盲开。 */
+#define REF_LOST_FRAMES     (20)
+static int s_ref_lost = 0;              /* 连续没找到起点的帧数 */
 static int s_row_white[V_H];            /* 每行白像素总量 */
 static int s_corner_hold = 0;           /* 折角方向还要保持几帧 */
 static int s_corner_dir_keep = 0;       /* 保持的折角方向 */
@@ -43,6 +60,17 @@ static int s_corner_x_keep = 0;         /* 保持的折角远端 x */
 static int s_corner_fresh = 0;          /* 本帧是不是有新判定（区别于记忆恢复） */
 static int s_corner_cfm_dir = 0;        /* 连续确认：方向 */
 static int s_corner_cfm_cnt = 0;        /* 连续确认：已连续多少帧 */
+
+/* 2026-11-29: 直角与十字同时出现时的"悬置"状态。
+ *
+ * 背景：track_build() 的跟线循环遇到直角行就 break，同一帧里
+ *       更上面的十字根本走不到。紧挨十字的直角因此只来得及报 1 帧。
+ * 做法：十字接管期间把这份尚未确认的证据存起来，十字放开后重报一次。
+ *       不直接把 s_corner_cfm_cnt 推到阈值，是因为它可能带着上一帧
+ *       的残留，直接放过等于拆掉确认这道安全闸。 */
+static int s_pend_valid = 0;            /* 有悬置的直角证据 */
+static int s_pend_dir   = 0;            /* 悬置的方向 */
+static int s_pend_far   = 0;            /* 悬置的远角 x */
 #if (CFG_CROSS_LOCK)
 static int s_cross_lock_x   = -1;       /* 十字直行锁定的 x */
 static int s_cross_lock_cnt = 0;        /* 已经锁了多少帧 */
@@ -508,13 +536,20 @@ int track_build(int prefer_side)
      * ★ 2026-11-20 改：第一判据是"往上还能接多少行"（start_chain），
      *   离上一帧底部点远近只用来打破平局。见 start_chain 的注释。 */
     {
-        int ref = (s_prev_bottom >= 0) ? s_prev_bottom : (V_W / 2);
+        int ref;
         int y0 = V_H - 1;
         int ymin = V_H - 1 - CFG_START_ROWS;
         int best_y = -1;
         int best_i = -1;
         int best_chain = -1;
         float best_d = 1.0e6f;
+
+        /* 丢线太久就丢掉过期参考点，退回画面中心重找 */
+        if (s_ref_lost >= REF_LOST_FRAMES) {
+            s_prev_bottom = -1;
+            s_ref_lost = 0;
+        }
+        ref = (s_prev_bottom >= 0) ? s_prev_bottom : (V_W / 2);
 
         start_y = -1;
         if (ymin < 0) {
@@ -560,10 +595,14 @@ int track_build(int prefer_side)
             g_path_top_x = (int)cur;
             g_path_rows = 1;
             s_prev_bottom = (int)cur;
+            s_ref_lost = 0;
         }
     }
 
     if (start_y < 0) {
+        if (s_ref_lost < 1000) {
+            s_ref_lost++;
+        }
         return 0;                           /* 本帧没跟到线 */
     }
 
@@ -577,6 +616,27 @@ int track_build(int prefer_side)
          * 这样环岛入口那两行过渡不会被误当成十字。 */
         int cross_now = !g_exit_active && ((g_elem == 1) || (g_cross_rows >= 2)) &&
                         ((g_island_on == 0) || (g_cross_rows >= 3));
+
+        /* 2026-11-29 修复：直角还没确认完时，不许十字把它的证据丢掉。
+         *
+         * 问题链条（直角紧挨十字时必然发生）：
+         *   1) 本帧检测到直角 -> 计数器 +1，还差 1~2 帧才够
+         *      CFG_CORNER_CONFIRM_TRACK
+         *   2) 下一帧十字进入视野，cross_now = 1
+         *   3) 下面无条件执行 g_corner_dir = 0 / s_corner_hold = 0
+         *   4) 于是确认循环的另一半（else 分支）把 s_corner_cfm_cnt
+         *      也清回 0 —— 之前的检测白做了
+         *   5) 而且整段直接 return 1，后面的检测逻辑这一帧完全没跑
+         *
+         * 结果就是"直角紧挨十字就识别不到"。
+         *
+         * 判据：计数器已经有票（>= CFG_CORNER_CONFIRM_TRACK）。
+         *   没确认完的直角本来就不该让十字覆盖（它还没开始转向）；
+         *   已确认的直角必须保持，因为它正驱动 look_x。 */
+        if ((s_corner_cfm_cnt >= CFG_CORNER_CONFIRM_TRACK) &&
+            (s_corner_hold > 0) && (g_corner_dir != 0)) {
+            cross_now = 0;
+        }
 
         if (cross_now && (s_cross_lock_cnt == 0)) {
             /* 用"进十字之前最后一帧"的底部点，而不是这一帧的 ——
@@ -593,6 +653,14 @@ int track_build(int prefer_side)
             /* ★ 十字锁生效 = 这条路直走，之前判出来的折角一律作废。
              *   不清的话折角记忆（s_corner_hold）会在 track_steer 里
              *   把 look_x 抢回折角远端，十字里 err 会从 +1 变成 -64。 */
+            /* 2026-11-29：还没确认完的直角先存起来，十字放开后再补报。
+             * 否则"直角紧挨十字"就永远少这几帧证据。 */
+            if ((s_corner_hold > 0) && (g_corner_dir != 0) &&
+                (s_corner_cfm_cnt < CFG_CORNER_CONFIRM_TRACK)) {
+                s_pend_valid = 1;
+                s_pend_dir   = g_corner_dir;
+                s_pend_far   = g_corner_far_x;
+            }
             g_corner_dir = 0;
             s_corner_hold = 0;
             s_cross_after = CFG_CROSS_AFTER;   /* 十字后保持直行若干帧 */
@@ -928,6 +996,23 @@ int track_build(int prefer_side)
      *   不清记忆的话，单帧噪声会被 CFG_CORNER_HOLD 放大 8 帧，
      *   下一帧门控又从记忆里读到同一个方向，白白累加。
      * ============================================================ */
+    /* 2026-11-29：补报悬置的直角证据。
+     * 十字接管时把未确认的直角存了起来，这里在确认闸门之前重报一次，
+     * 让计数器能接着涨，而不是等十字完了再从头找。
+     * 只在十字已经放开（s_cross_after 归零）时才补，
+     * 免得和十字锁定的"回退到直线"打架。 */
+    if (s_pend_valid && (s_cross_after == 0)) {
+        if (g_corner_dir == 0) {
+            g_corner_dir   = s_pend_dir;
+            g_corner_far_x = s_pend_far;
+            s_corner_fresh = 1;              /* 算一次有效证据 */
+            s_corner_hold  = CFG_CORNER_HOLD;/* 重新给转向窗口 */
+            s_corner_dir_keep = s_pend_dir;
+            s_corner_x_keep   = s_pend_far;
+        }
+        s_pend_valid = 0;
+    }
+
     if (g_corner_dir != 0) {
         if (s_corner_fresh) {
             if (g_corner_dir == s_corner_cfm_dir) {
@@ -938,13 +1023,49 @@ int track_build(int prefer_side)
                 s_corner_cfm_dir = g_corner_dir;
                 s_corner_cfm_cnt = 1;
             }
+        } else if (s_corner_hold > 0) {
+            /* 2026-11-28 修复（第二处）：保持帧也算确认证据。
+             *
+             * 问题：
+             *   直角在画面里往往只露 1~2 帧（CFG_CORNER_HOLD 就是
+             *   为了拉长它才存在的）。而确认闸门要求 3 次
+             *   "s_corner_fresh = 1" 的独立检测。两者互斥：
+             *     第 1 帧 检测 -> cnt=1 < 3 -> 撤销
+             *     第 2 帧 保持 -> fresh=0 -> cnt 不涨 -> 撤销
+             *     第 3 帧 保持 -> fresh=0 -> cnt 不涨 -> 撤销
+             *   计数器永远停在 1，直角永远确认不了。
+             *
+             * 保持帧本来就代表"同一个直角还 presumed 在"，
+             * 算作持续证据才自洽。
+             *
+             * 效果：单次检测 + 保持帧，2 帧后（约 40ms）确认，
+             *   随后保持期内的每一帧都真正参与转向。 */
+            if (g_corner_dir == s_corner_cfm_dir) {
+                if (s_corner_cfm_cnt < 1000) {
+                    s_corner_cfm_cnt++;
+                }
+            }
         }
+        /* 2026-11-28 fix:
+         *   The old code reset s_corner_hold AND the accumulators
+         *   (s_corner_cfm_dir / s_corner_cfm_cnt) right here. Trace:
+         *     frame 1 -> detection -> cnt = 1
+         *               cnt < 3    -> everything cleared to 0
+         *     frame 2 -> detection -> cnt = 1 again ...
+         *   The counter could never reach CFG_CORNER_CONFIRM_TRACK, so a
+         *   corner only registered if 3 CONSECUTIVE frames all detected
+         *   it. Corners typically show up for 1-2 frames (which is why
+         *   CFG_CORNER_HOLD exists), hence "sometimes not detected".
+         *
+         *   Now only the current-frame result is revoked. The accumulator
+         *   and s_corner_hold survive, so CFG_CORNER_HOLD can bridge the
+         *   gaps between detections and confirm within its window. */
         if (s_corner_cfm_cnt < CFG_CORNER_CONFIRM_TRACK) {
             g_corner_dir   = 0;
             g_corner_far_x = 0;
-            s_corner_hold  = 0;      /* 关键：连记忆一起清 */
-            s_corner_cfm_dir = 0;
-            s_corner_cfm_cnt = 0;
+        } else {
+            /* 已确认：悬置证据的任务完成，别再重报。 */
+            s_pend_valid = 0;
         }
     } else {
         s_corner_cfm_dir = 0;
@@ -1103,12 +1224,43 @@ void track_steer(void)
     /* 折角修正：既然已经判定这是折角（线明确往哪边拐），前瞻就直接用折角方向，
      * 不再受"路径够不够长"的限制——否则前瞻会落在还没拐的那段竖直线上，
      * 算出来的偏差只有几点，车照样冲过去。 */
+    /* 折角方向盘（2026-11-28 启用）
+     *
+     * 为什么需要：
+     *   track_build() 把直角行的 g_mid_line 改成"远角"（一个离车身很远的
+     *   横向位置），但 track_steer() 的前瞻点是从 y0（最底部有值的那一行）
+     *   往上数 LOOK 行。直角行在画面上方，通常落在窗口之外，
+     *   所以那个远角根本没用上 —— 确认了也不转。
+     *
+     *   实测：LOOK 默认 38，直角行一般在 y≈20~40 的检测窗口里，
+     *   而 y0≈110，y0-38=72，窗口只覆盖 72~110 行，够不到直角行。
+     *
+     * 现在：只要 g_corner_dir 非 0（已确认），前瞻点强制指向直角远角。
+     *   保持期内每一帧都生效，直到 s_corner_hold 用完。
+     *
+     * 注意只改 x、不改 y：
+     *   原来同时把 look_y 设成 g_path_top，而 g_path_top 在直角行，
+     *   于是下面算斜率时 yn = y0-14 到 y0 这一段仍然取的是"转角前的直线"，
+     *   方向和 look 点相反，两个项互相打架。
+     *   让 look_y 保持正常值，斜率项描述的就是车头当前姿态，不冲突。 */
 #if (CFG_CORNER_ENABLE)
     if (g_corner_dir != 0) {
         look_x = g_corner_far_x;
-        look_y = g_path_top;
     }
 #endif
+    /* 2026-11-29 回滚说明：
+     *
+     * 这一段 2026-11-28 曾去掉宏保护直接启用，结果直道上前瞻点乱飞。
+     * 原因：g_corner_dir 在 track_build() 里"检测到就写"，
+     *       确认闸门在函数末尾才撤销。虽然对被撤销的帧是安全的，
+     *       但同一次改动还把"保持帧"计入了确认，
+     *       于是直道上一次误检就能在这个窗口里把 look_x 拽走。
+     *       far 被钳在 cur +- CFG_CORNER_LOOK(=40px)，
+     *       正常直道的 err 只有 +-3px，所以观感就是"前瞻点飞到边上"。
+     *
+     * 现在退回 CFG_CORNER_ENABLE 控制（当前为 0 = 关闭）。
+     * 等直角"识别不到"彻底解决、确认误检率降下来之后，
+     * 再把 vision_cfg.h 的 CFG_CORNER_ENABLE 改 1 单独验证这一段。 */
 
     /* 【移植补丁】畸变补偿（CFG_UNDIST_ENABLE）
      *

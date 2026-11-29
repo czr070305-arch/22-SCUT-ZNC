@@ -283,7 +283,35 @@ void ctrl_tick(void)
     //---- 2) 丢线判定与转向决策 ----
     if(!ctrl_err_valid)
     {
-        ctrl_lost_ms += CTRL_PERIOD_MS;
+        /* ---- 出岛期间暂停丢线计时（2026-11-29）----
+         *
+         * 问题：
+         *   ISLAND_ST_AFTER 阶段转向完全由 yaw 角度环驱动
+         *   （island_get_turn_blend() 返回 w = 1.0，第 3.5 步会把
+         *   turn 整个替换成 yaw_turn）。这段时间根本不需要视觉。
+         *   但视觉若恰好丢了 3 秒线，ctrl_lost_ms 照样累加，
+         *   然后 chassis_stop() 把车停在出口 —— 而角度环正好好工作着。
+         *
+         * 做法：
+         *   角度环全权接管（w >= 1.0）时不计时、不累加、不刹车。
+         *   一旦进 HANDOFF（w 从 1 线性降到 0），视觉开始参与，
+         *   计时立即恢复 —— 那时确实需要视觉了。
+         *
+         * 安全性：
+         *   AFTER 阶段有 ISLAND_AFTER_MAX_MS 硬上限兜底，
+         *   角度环收敛不了也会强制进 HANDOFF，不会无限不刹车。
+         *   TEST（角度环测试页）虽然 w 也是 1，但它一直喂 valid=1，
+         *   不会走进这个分支。
+         *
+         * 传 NULL 只取权重，避免和第 3.5 步重复（该函数无副作用）。 */
+        {
+            uint8 yaw_driving = (island_get_turn_blend(0) >= 1.0f) ? 1 : 0;
+
+            if (!yaw_driving)
+            {
+                ctrl_lost_ms += CTRL_PERIOD_MS;
+            }
+        }
 
         if(ctrl_lost_ms >= CTRL_LOST_STOP_MS)
         {

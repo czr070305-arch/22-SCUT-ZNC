@@ -59,6 +59,8 @@ static uint32 s_frame_cnt = 0;
 static uint8  s_inited = 0;
 static uint8  s_disp_on = 0;
 static uint8  s_hold    = 0;      /* 1=让出取帧权(RAW 页在用摄像头) */
+static uint32 s_wd_ms    = 0;     /* C: frame watchdog, ms since last frame */
+static uint32 s_wd_retry = 0;     /* C: at most one re-init per second */
 
 /* --------------------------------------------------------------------------
  * 畸变模型（正投影）：理想像素 (u,v) → 畸变像素 (xd,yd)
@@ -300,6 +302,36 @@ void vision_task(void)
         return;
     }
 
+    /* C: frame watchdog (2026-11-28)
+     *
+     * Symptom: right after reset the camera is fine, yet the middle line
+     * and the look-ahead cross vanish and the car stops. Suspected chain:
+     * the DVP DMA/enable bits were turned off (task_capture cap_dvp_pause
+     * does exactly that), or the SCCB/DVP config went bad, so
+     * mt9v03x_finish_flag never rises again. s_cam_ok stays 1, so the
+     * branch below never runs; the main loop spins, g_lost_cnt only climbs,
+     * ctrl latches STOPPED and only a reset gets it back.
+     *
+     * Rule: WD_LIMIT calls without a completed frame -> re-init, at most
+     * once a second. Each call adds WD_STEP, so the counter reaches
+     * WD_LIMIT*WD_STEP = 1000. The real main-loop period is 3-20 ms, so
+     * the wall-clock timeout lands between 1 s and 5 s. The error is in
+     * the safe direction: it fires earlier than nominal, never later.
+     *
+     * At 50 fps the counter is cleared 50 times a second and never gets
+     * near the limit. During s_hold this function returns above, so the
+     * RAW / CAPTURE pages are unaffected. */
+    if ((s_wd_ms += 4) >= 1000) {
+        s_wd_ms = 0;
+        if (s_wd_retry < 1) {
+            s_wd_retry++;
+            if (mt9v03x_init() == 0) {
+                mt9v03x_set_exposure_time(VISION_CAM_EXP_TIME);
+            }
+        }
+        return;
+    }
+
     /* ---- 摄像头没起来：每约 0.5s 重试一次 ---- */
     if (!s_cam_ok) {
         static uint32 s_retry_tick = 0;
@@ -316,6 +348,9 @@ void vision_task(void)
 
     /* ---- 有新帧才处理；CFG_PROC_EVERY_N 控制"隔几帧算一次" ---- */
     if (mt9v03x_finish_flag) {
+        s_wd_ms    = 0;
+        s_wd_retry = 0;
+
         mt9v03x_finish_flag = 0;
 
         if ((s_frame_cnt % CFG_PROC_EVERY_N) == 0) {

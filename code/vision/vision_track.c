@@ -60,6 +60,15 @@ static int s_corner_x_keep = 0;         /* 保持的折角远端 x */
 static int s_corner_fresh = 0;          /* 本帧是不是有新判定（区别于记忆恢复） */
 static int s_corner_cfm_dir = 0;        /* 连续确认：方向 */
 static int s_corner_cfm_cnt = 0;        /* 连续确认：已连续多少帧 */
+/* 2026-11-29: 本帧爬线途中是否见过"包含预测点的宽段"。
+ *
+ * corner_from_path_end() 兜底判定原来的假设是"路径在画面顶部断掉 =
+ * 被折角横臂挡住了"。实测（dataset seq012 / seq052）这个假设不成立：
+ * 赛道外的白板、杂物、标记带都会让路径爬到裁剪线才断，然后被误判成折角。
+ *   真折角 CL/CR：爬线途中都见过 w=43 / w=65 的宽段
+ *   直道误报   ：最宽只有 w=10 / w=8，从没见过宽段
+ * 所以兜底必须先确认"这一帧真的见过宽段"，否则不进。 */
+static int s_saw_wide = 0;              /* 本帧见过包含 pred 的宽段 */
 
 /* 2026-11-29: 直角与十字同时出现时的"悬置"状态。
  *
@@ -375,6 +384,14 @@ static void corner_from_path_end(void)
         return;
     }
 
+    /* 2026-11-29: 必须见过宽段才准行。
+     * 路径爬到裁剪线就断，不代表出现了折角 —— 赛道外的白板/杂物/标记带
+     * 同样会让跟线提前结束。实测 dataset seq012/seq052 两张直道图就是
+     * 这样被误判成折角的。真折角的共同点是爬线途中确实见过宽段。 */
+    if (!s_saw_wide) {
+        return;
+    }
+
     /* 折角横臂可能落在路径顶部的【上方】（线在顶部拐走）也可能在【下方】
      * （横臂把爬线挡住了），两边都要看。 */
     for (y = g_path_top - 10; (y <= g_path_top + 4) && (y < V_H); y++) {
@@ -520,6 +537,7 @@ int track_build(int prefer_side)
     }
 
     s_corner_fresh = 0;                  /* 本帧是否有新折角判定，下面各判定点会置 1 */
+    s_saw_wide = 0;                      /* 本帧是否见过宽段，见变量注释 */
 
     /* ★ 2026-11-20：折角记忆。折角往往只有 1~2 帧能看见（车一转头，
      *   横臂就出画了），没有记忆的话"看见折角→下一帧没了→车回正"，
@@ -901,6 +919,7 @@ int track_build(int prefer_side)
                     int dl = iabs(g_runs[y][widx].l - (int)cur);
                     int dr = iabs(g_runs[y][widx].r - (int)cur);
                     int far;
+                    s_saw_wide = 1;             /* 见过宽段，兜底判定需要这条证据 */
 
                     /* ★ 宽段只朝【一侧】延伸 = 当前点贴着它的一端，另一端伸得很远。
                      *   L 形折角就是这样（线到这里拐走，只剩一条胳膊）；
@@ -1060,10 +1079,23 @@ int track_build(int prefer_side)
          *   Now only the current-frame result is revoked. The accumulator
          *   and s_corner_hold survive, so CFG_CORNER_HOLD can bridge the
          *   gaps between detections and confirm within its window. */
-        if (s_corner_cfm_cnt < CFG_CORNER_CONFIRM_TRACK) {
-            g_corner_dir   = 0;
-            g_corner_far_x = 0;
-        } else {
+        /* 2026-11-29: 取消"连续 N 帧才放行"这道闸门。
+         *
+         * 为什么：直角在画面里只露出 1~2 行宽段（实测 dataset 里 7 张
+         *   直角图，满足「w>38 且包含预测点且 y>=50」的行数全部只有 1 行）。
+         *   车速一高，那一行可能整帧都扫不到；再要求连续 3 帧等于把
+         *   本来就极窄的机会再除以 3。
+         *
+         * 现在怎么做：
+         *   计数 s_corner_cfm_cnt 仍然照常累加，只是不再用它否决当前帧。
+         *   检测到即生效，转向立刻开始。
+         *
+         * 误报靠什么挡：
+         *   点1 / 点2 自身的几何判据，加上 corner_from_path_end 的
+         *   s_saw_wide 前置条件（同一天新增）。确认闸门本来就是冗余的一层
+         *   —— 保持帧 s_corner_hold 已经把 1 次检测放大成 3 次，
+         *   这个机制的存在本身就说明连续帧判据对直角不适用。 */
+        if (s_corner_cfm_cnt >= CFG_CORNER_CONFIRM_TRACK) {
             /* 已确认：悬置证据的任务完成，别再重报。 */
             s_pend_valid = 0;
         }

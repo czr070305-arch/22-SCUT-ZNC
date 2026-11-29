@@ -25,6 +25,12 @@ static volatile uint8 s_vision_on = 0;
 /* 环岛左右方向，只做遥测 */
 static volatile int s_side = 0;
 
+/* 2026-11-29: 进环那一刻锁存的方向，只给"出岛门限选哪个值"用。
+ * 为什么不用 s_side: 它每帧被 island_set_side() 刷新，出岛判定那一刻
+ * 视觉可能已经清掉 g_island_on（elem_side 归 0），方向就丢了。
+ *   +1 = 右环岛 / -1 = 左环岛 / 0 = 未知 */
+static int s_latched_side = 0;
+
 /* 一级判据是否已通过（转过 > ISLAND_ENTER_DEG）。
  *
  * 这是整套逻辑的核心防护：没有它，刚进环 Δyaw ≈ 0 会立刻满足 < 25 而出岛。
@@ -177,6 +183,7 @@ void island_init(void)
     s_start_yaw  = 0.0f;
     s_vision_on  = 0;
     s_side       = 0;
+    s_latched_side = 0;
     s_exit_armed = 0;
     s_running_ms = 0;
     s_after_ms   = 0;
@@ -438,6 +445,7 @@ void island_tick(void)
     imu_t ang;
     uint8 have_yaw;
     float delta;
+    float exit_deg;         /* 出岛判定门限，按左右环岛选值 */
 
     /* ---- 先读 yaw。读不到就什么都不做，保持当前状态 ----
      *
@@ -519,6 +527,7 @@ void island_tick(void)
             s_force_exit  = 0;          /* 清掉上一次环岛残留的强制出口标记 */
             s_stall_ms    = 0;
             s_stall_lap_deg = 0.0f;
+            s_latched_side = s_side;    /* 锁存方向，出岛时选门限用 */
             s_st         = ISLAND_ST_RUNNING;
             break;
         }
@@ -580,7 +589,16 @@ void island_tick(void)
              *   超时路径：s_force_exit 已置 1，等下一圈扫过同一个窗口
              * 两者都需要 s_lap_deg >= 300，此时这个条件早就满足，
              * 相当于只靠 a 决定，出岛点始终在环岛出口的物理位置。 */
-            if ((fabsf(delta) < ISLAND_EXIT_DEG) &&
+            /* 2026-11-29: 左右环岛出岛门限分开，并从 TRACK 页调参项读取
+             * （TUNE_ISLE_EXIT_L / TUNE_ISLE_EXIT_R，单位度）。
+             * 方向未知时用右环岛的值（较宽松），宁可晚一点出也不要在环里绕圈。
+             * 为什么放在 here 而不是每次进 RUNNING 读：
+             *   调参是在 TRACK 页停车时做的，不会在环岛中途改，
+             *   但放这里能保证"改了立刻生效"，不必重进一次环岛。 */
+            exit_deg = (s_latched_side < 0) ? tune_get(TUNE_ISLE_EXIT_L)
+                                            : tune_get(TUNE_ISLE_EXIT_R);
+
+            if ((fabsf(delta) < exit_deg) &&
                 (s_lap_deg >= ISLAND_LAP_MIN_DEG))
             {
                 s_st              = ISLAND_ST_AFTER;

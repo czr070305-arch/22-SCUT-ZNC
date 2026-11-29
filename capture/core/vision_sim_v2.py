@@ -30,27 +30,27 @@ V_W, V_H = 188, 120
 CFG = dict(
     THRE_MARGIN=8, THRE_MIN=30, THRE_MAX=196, THRE_DARK_PCT=12,
     RUN_W_MIN=3, RUN_W_MAX_NARROW=38, RUN_W_MAX_WIDE=150,
-    CROSS_W=60, ROW_WHITE_MAX=96,
-    START_ROWS=9, START_TOL=36,
+    CROSS_W=50, ROW_WHITE_MAX=130,
+    START_ROWS=20, START_TOL=55,
     TOL_BASE=7.0, TOL_GROW=0.75, TOL_MAX=26.0,
-    EXTRAP_ROWS=9, BLIND_ROWS=24, SLOPE_SMOOTH=0.72,
-    LOOKAHEAD=44, ERR_OFF_W=1.0, ERR_SLOPE_W=4.0,
-    CORNER_ENABLE=0, CORNER_BIAS=8.0,
+    EXTRAP_ROWS=14, BLIND_ROWS=24, SLOPE_SMOOTH=0.72,
+    LOOKAHEAD=38, ERR_OFF_W=1.0, ERR_SLOPE_W=4.0,
+    CORNER_ENABLE=0, CORNER_BIAS=20.0,
     CORNER_MIN_ROWS=12, CORNER_W_MAX=110, CORNER_NEAR_END=8,
-    RUN_EDGE_TOL=6, CORNER_LOOK=40, CORNER_MIN_Y=10,
+    RUN_EDGE_TOL=6, CORNER_LOOK=40, CORNER_MIN_Y=50,
     MIN_ROWS_STEER=10,
     FORK_REF_TOL=13, FORK_MIN_ROWS=12,
     BRANCH_MIN_D=11, BRANCH_MAX_D=42, DIVERGE_PX=4,
-    ISLE_MIN_ROWS=12, ISLE_SEP_MIN=8, ISLE_SEP_MAX=60,
+    ISLE_MIN_ROWS=10, ISLE_SEP_MIN=8, ISLE_SEP_MAX=60,
     ISLE_LAST_SEP=16, ISLAND_EXIT_ROWS=36,
     CROSS_ARM_MIN=18, ISLAND_FORCE=14, ELEM_CD=22,
     ISLAND_SIDE=0, ISLAND_MIN_FRAME=10, ISLAND_MAX_FRAME=260,
     ISLAND_QUIET=5,
     UNDIST_ENABLE=1,
-    TRACK_TOP=24,
+    TRACK_TOP=8,
     START_CHAIN_ROWS=8, START_CHAIN_TOL=12.0, START_CHAIN_MIN=3,
     CORNER_FORK_ROWS=7, CORNER_FORK_SEP=8, CORNER_END_MIN=8,
-    CORNER_HOLD=3, ELEM_EXTRA_ROWS=20,
+    CORNER_HOLD=8, CORNER_CONFIRM_TRACK=3, ELEM_EXTRA_ROWS=20,
     ISLE_CONFIRM=2, ISLE_FAST_ROWS=12, ISLE_ENTRY_ROWS=10,
     HEAD_ROWS=14,
     STATE_MAX_CORNER=30, STATE_MAX_CROSS=40, STATE_MAX_ISLAND=250,
@@ -221,6 +221,7 @@ class G:
         self.fork_rows = 0
         self.isle_rows = 0
         self.cross_rows = 0
+        self.cross_after = 0      # 十字刚过去, 这段时间不许判折角
 
         self.state = 0
         self.state_frames = 0
@@ -239,6 +240,10 @@ class G:
         self.corner_hold = 0
         self.corner_dir_keep = 0
         self.corner_x_keep = 0
+        self.corner_fresh = 0     # 本帧是否有新判定(区别于记忆恢复)
+        self.corner_cfm_dir = 0   # 连续确认方向
+        self.corner_cfm_cnt = 0   # 连续确认计数
+        self.saw_wide = 0         # 本帧爬线时见过「包含pred的宽段」
         self.row_white = [0] * V_H
         self.sep = [0] * V_H
         self.br = [0] * V_H
@@ -378,11 +383,22 @@ def corner_from_path_end(g, runs):
         return
     if g.elem != 0 or g.fork_rows >= CFG['FORK_MIN_ROWS'] or g.isle_rows > 0:
         return
+    if g.cross_after > 0:                       # 固件:374
+        return
+    # 必须爬线途中见过「包含pred的宽段」才算折角。
+    # 只见窄段说明路径是「爬到顶部裁剪线」断的(赛道外的线/杂物),
+    # 不是被横臂挡住 —— 不能凭这个判折角。
+    if not g.saw_wide:
+        return
 
     pos_rows = neg_rows = 0
     pos_d = neg_d = 0
     for y in range(g.path_top - 10, g.path_top + 5):
         if y < 0 or y >= V_H:
+            continue
+        # 固件:386-390 —— 整行大面积白(横臂/反光行)里的"窄段"是被切碎的横臂,
+        # 不是折角的另一条腿。不跳过的话十字横臂会被误判成折角。
+        if g.row_white[y] > CFG['ROW_WHITE_MAX']:
             continue
         m = g.mid[y] if g.mid[y] >= 0 else g.path_top_x
         for (l, r) in runs[y]:
@@ -410,6 +426,7 @@ def corner_from_path_end(g, runs):
         return
 
     g.corner_dir = side
+    g.corner_fresh = 1
     g.corner_far_x = g.path_top_x + g.corner_dir * CFG['CORNER_LOOK']
     g.corner_far_x = max(2, min(V_W - 3, g.corner_far_x))
     g.corner_hold = CFG['CORNER_HOLD']
@@ -429,6 +446,8 @@ def track_build(g, runs, prefer_side=0):
     g.bottom_x = -1
     g.corner_dir = 0
     g.corner_far_x = 0
+    g.corner_fresh = 0                 # 本帧是否有新判定
+    g.saw_wide = 0                     # 本帧是否见过宽段
 
     if g.corner_hold > 0:
         g.corner_dir = g.corner_dir_keep
@@ -530,6 +549,7 @@ def track_build(g, runs, prefer_side=0):
                         far = max(far, int(cur) - CFG['CORNER_LOOK'])
                     g.corner_dir = 1 if far > int(cur) else -1
                     g.corner_far_x = far
+                    g.corner_fresh = 1
                     g.corner_hold = CFG['CORNER_HOLD']
                     g.corner_dir_keep = g.corner_dir
                     g.corner_x_keep = g.corner_far_x
@@ -586,6 +606,7 @@ def track_build(g, runs, prefer_side=0):
             l, r = runs[y][widx]
             w = r - l + 1
             if w > CFG['RUN_W_MAX_NARROW']:
+                g.saw_wide = 1
                 above_ok = 0
                 dl = iabs(l - int(cur))
                 dr = iabs(r - int(cur))
@@ -599,10 +620,15 @@ def track_build(g, runs, prefer_side=0):
                     if find_run_near(runs, y - k, pred, tol + 12.0, True) >= 0:
                         above_ok = 1
                         break
-                if (not above_ok and g.path_rows >= CFG['CORNER_MIN_ROWS']
+                # 与固件 vision_track.c:933-939 对齐：
+                #   ((!above_ok) || (y >= CORNER_MIN_Y))  —— 近端不再用"上方有线"否决
+                #   y >= CORNER_MIN_Y 是硬条件，所以这一项恒真；保留是为了对照可读
+                if (((not above_ok) or (y >= CFG['CORNER_MIN_Y']))
+                        and g.path_rows >= CFG['CORNER_MIN_ROWS']
+                        and y >= CFG['CORNER_MIN_Y']
                         and g.elem != 1 and g.isle_rows == 0
                         and g.fork_rows < CFG['FORK_MIN_ROWS']
-                        and not two_runs_above(g, runs, y, pred)
+                        and ((not two_runs_above(g, runs, y, pred)) or (y >= CFG['CORNER_MIN_Y']))
                         and (w <= CFG['CORNER_W_MAX'] or one_side)):
                     far = l if iabs(l - int(cur)) > iabs(r - int(cur)) else r
                     if far > int(cur):
@@ -611,6 +637,7 @@ def track_build(g, runs, prefer_side=0):
                         far = max(far, int(cur) - CFG['CORNER_LOOK'])
                     g.corner_dir = 1 if far > int(cur) else -1
                     g.corner_far_x = far
+                    g.corner_fresh = 1
                     g.corner_hold = CFG['CORNER_HOLD']
                     g.corner_dir_keep = g.corner_dir
                     g.corner_x_keep = g.corner_far_x
@@ -628,6 +655,26 @@ def track_build(g, runs, prefer_side=0):
         cur += slope
 
     corner_from_path_end(g, runs)
+
+    # ---- 折角计数 (固件 vision_track.c 同步, 2026-11-29) ----
+    # 计数照常累加, 但【不再用它否决当前帧】。
+    # 固件那边同时去掉了"连续 N 帧才放行": 直角只露 1~2 行宽段,
+    # 高速下那一行可能整帧扫不到, 再要求连续 3 帧等于把机会除以 3。
+    if g.corner_dir != 0:
+        cdir = g.corner_dir
+        if g.corner_fresh:
+            if cdir == g.corner_cfm_dir:
+                g.corner_cfm_cnt = min(g.corner_cfm_cnt + 1, 1000)
+            else:
+                g.corner_cfm_dir = cdir
+                g.corner_cfm_cnt = 1
+        elif g.corner_hold > 0:
+            if cdir == g.corner_cfm_dir:
+                g.corner_cfm_cnt = min(g.corner_cfm_cnt + 1, 1000)
+    else:
+        g.corner_cfm_dir = 0
+        g.corner_cfm_cnt = 0
+
     g.path_slope = slope
     return 1
 

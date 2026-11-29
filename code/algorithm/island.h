@@ -20,8 +20,25 @@
 /* 一级：确认"真的进环了"需要转过的角度。*/
 #define ISLAND_ENTER_DEG        (30.0f)
 
-/* 二级：出岛判据。车头回到入环前的朝向 ±10° 以内算转满一圈。*/
-#define ISLAND_EXIT_DEG         (25.0f)
+/* 二级：出岛判据。车头回到入环前的朝向，误差在该门限以内算转满一圈。
+ *
+ * 2026-11-29: 左右环岛分开设，并且已经改成【运行时参数】。
+ *
+ *   实际生效的值来自 TRACK 页调参项：
+ *     TUNE_ISLE_EXIT_R  (ISL_R)  右环岛，默认 25 度
+ *     TUNE_ISLE_EXIT_L  (ISL_L)  左环岛，默认 10 度
+ *   见 tune.c 的 g_tune_items[] 和 island.c 出岛判定处。
+ *
+ *   下面三个宏只作为"默认值文档"保留，island.c 已不再直接使用。
+ *   那个 300 度的累计转角条件（ISLAND_LAP_MIN_DEG）仍然独立生效。
+ *
+ *   方向取自进环瞬间锁存的 s_latched_side：
+ *     +1 = 右环岛  -> ISL_R
+ *     -1 = 左环岛  -> ISL_L
+ *      0 = 方向未知 -> 用 ISL_R（较宽松），宁可晚一点出也不要在环里绕圈 */
+#define ISLAND_EXIT_DEG         (25.0f)     /* 兼容旧引用，等同于 _R */
+#define ISLAND_EXIT_DEG_R       (25.0f)     /* 右环岛默认值，见 TUNE_ISLE_EXIT_R */
+#define ISLAND_EXIT_DEG_L       (10.0f)     /* 左环岛默认值，见 TUNE_ISLE_EXIT_L */
 
 /* 三级：控制层超时兜底（毫秒）。 */
 #define ISLAND_TIMEOUT_MS       (12000u)

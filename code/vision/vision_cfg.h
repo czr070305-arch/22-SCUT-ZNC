@@ -216,7 +216,7 @@
 /* 环岛: "梭形轮廓"至少连续多少行
  * 6 太松: 直角弯的横向宽条 + 竖线会被当成环岛的两条边。
  * 12 行才能体现"先分开、又合回去"的梭形。 */
-#define CFG_ISLE_MIN_ROWS    (10)        /* 环岛"梭形轮廓"至少连续多少行 */   /* 2026-11-24: 12->10，让入口1 更早接住 fork 抖动 */
+#define CFG_ISLE_MIN_ROWS    (14)        /* 环岛"梭形轮廓"至少连续多少行 */   /* 2026-11-24: 12->10，让入口1 更早接住 fork 抖动 */
 #define CFG_ISLE_SEP_MIN     (8)        /* 两线间距的合理下限 */
 #define CFG_ISLE_SEP_MAX     (60)       /* 两线间距的合理上限 */
 #define CFG_ISLE_GAP_MIN     (3)        /* 保留：兼容旧判据 */
@@ -464,7 +464,7 @@
  * 8 像素约等于一个线宽，太小会被爬线噪声带偏。 */
 #define CFG_ISLE_SIDE_MIN_PX   (8)
 
-#define CFG_ISLE_ERR_PUSH    (35.0f)
+#define CFG_ISLE_ERR_PUSH    (25.0f)
 
 /* Keep the tuned entry push, then reduce the steady ring push. */
 #define CFG_ISLE_RUN_ERR_PUSH     (10.0f)

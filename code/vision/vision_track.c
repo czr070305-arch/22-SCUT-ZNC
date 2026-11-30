@@ -38,6 +38,14 @@ int   g_lost_cnt = 0;
 /* 分段拟合结果（2026-11-20） */
 
 static int s_prev_bottom = -1;          /* 上一帧底部跟踪点（跨帧先验） */
+/* 参考点连丢这么多帧就强制失效，回到画面中心重新找线。
+ * 为什么需要：s_prev_bottom 只在“跟线成功”时更新。一旦它停在错误位置，
+ *   CFG_START_TOL(55) 会把底部 20 行里的候选起点全部拒掉，每帧都
+ *   start_y < 0 于是永远不更新，形成死锁。表现就是画面静止时红线和
+ *   绿十字彻底不显示，只有晃动车身/复位才能偶然逃出来。
+ * 20 帧 @50fps = 400ms，足够短暂丢线自己恢复。 */
+#define REF_LOST_FRAMES     (20)
+static int s_ref_lost = 0;              /* 连续没找到起点的帧数 */
 static int s_row_white[V_H];            /* 每行白像素总量 */
 static int s_corner_hold = 0;           /* 折角方向还要保持几帧 */
 static int s_corner_dir_keep = 0;       /* 保持的折角方向 */
@@ -515,13 +523,20 @@ int track_build(int prefer_side)
      * ★ 2026-11-20 改：第一判据是"往上还能接多少行"（start_chain），
      *   离上一帧底部点远近只用来打破平局。见 start_chain 的注释。 */
     {
-        int ref = (s_prev_bottom >= 0) ? s_prev_bottom : (V_W / 2);
+        int ref;
         int y0 = V_H - 1;
         int ymin = V_H - 1 - CFG_START_ROWS;
         int best_y = -1;
         int best_i = -1;
         int best_chain = -1;
         float best_d = 1.0e6f;
+
+        /* 丢太久就让参考点失效，下面一行会退回画面中心 V_W/2 */
+        if (s_ref_lost >= REF_LOST_FRAMES) {
+            s_prev_bottom = -1;
+            s_ref_lost = 0;
+        }
+        ref = (s_prev_bottom >= 0) ? s_prev_bottom : (V_W / 2);
 
         start_y = -1;
         if (ymin < 0) {
@@ -567,10 +582,14 @@ int track_build(int prefer_side)
             g_path_top_x = (int)cur;
             g_path_rows = 1;
             s_prev_bottom = (int)cur;
+            s_ref_lost = 0;              /* 找到起点了，计数清零 */
         }
     }
 
     if (start_y < 0) {
+        if (s_ref_lost < 1000) {
+            s_ref_lost++;
+        }
         return 0;                           /* 本帧没跟到线 */
     }
 

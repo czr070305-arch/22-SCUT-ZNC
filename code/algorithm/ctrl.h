@@ -154,7 +154,7 @@
  * 反复喂同一个 err 会让积分持续累加(windup). */
 #define CTRL_LOST_HOLD_MS       (300)
 #define CTRL_LOST_HOLD_SLOW     (1.0f)
-#define CTRL_LOST_STOP_MS       (3000)
+#define CTRL_LOST_STOP_MS       (600)
 #define CTRL_LOST_SLOW_RATIO    (1.0f)
 
 /* 起步斜坡 (ms)
@@ -187,6 +187,23 @@ void ctrl_init(void);
  *   参数 valid: 1=本帧视觉可信, 0=不可信(丢线/置信度低)
  */
 void ctrl_set_error(float err, uint8 valid);
+
+/* The vision/control bridge selects this exit-only speed profile. */
+enum {
+    CTRL_EXIT_OFF = 0,
+    CTRL_EXIT_TRACK,
+    CTRL_EXIT_HOLD,
+    CTRL_EXIT_LOST
+};
+#define CTRL_EXIT_TRACK_SCALE        (0.80f)
+#define CTRL_EXIT_HOLD_SCALE         (0.65f)
+#define CTRL_EXIT_LOST_SCALE         (0.60f)
+#define CTRL_EXIT_SCALE_DOWN         (0.010f)
+#define CTRL_EXIT_SCALE_UP           (0.002f)
+#define CTRL_EXIT_LOST_TURN_DECAY    (0.995f)
+void ctrl_set_exit_phase(uint8 phase);
+/* Ordinary-corner-only request. 100 disables; exit profiles retain priority. */
+void ctrl_set_corner_speed(uint8 percent);
 
 //启动循迹 (软启动斜坡生效). 置启动请求, 下一控制拍在 TIM7 里生效
 void ctrl_start(void);

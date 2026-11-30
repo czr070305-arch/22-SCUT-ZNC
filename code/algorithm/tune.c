@@ -34,7 +34,7 @@ static const tune_item_t g_tune_items[TUNE_COUNT] =
 {
     /* name      min   max  step  dec   def */
     { "KP_LN",     5,      200,      5,   1,    110},  /* 直道P：大=回正快但画龙，小=稳但回正慢 */
-    { "KP_CR",    20,     250,      5,   1,  250 },  /* 弯道P：大=转得急，小=转不过来 */
+    { "KP_CR",    20,    300 ,      5,   1,  260 },  /* 弯道P：大=转得急，小=转不过来 */
     { "LOOK",     10,   80,    2,   0, 36 },   /* 前瞻行数            */
     { "SLOPE",     0,   12,    1,   0, 2 },   /* 斜率权重            */
     { "TMAX",    200,   2000,    50,   0, 1800 },  /* 差速上限RPM：大=转弯半径更小 */
@@ -42,41 +42,14 @@ static const tune_item_t g_tune_items[TUNE_COUNT] =
     { "Speed",   600,   3000,   100,   0, 2000 },  /* 巡航RPM：直道目标轮速 */
     { "THRE",    -64,   64,    4,   0, 4 },   /* 阈值 bias           */
     { "ERR_LP",    0,   95,    5,   0, 50 },   /* err 低通 0~95      */
-    /* ISLE 行（2026-11-26 新增）
-     *
-     * 环岛入口的"分叉持续行数"门槛。
-     * 实测（vision_cfg.h 原注释）:
-     *   入环时   fork_rows = 63~68
-     *   非入环处 fork_rows = 17
-     *   环内     fork_rows = 14~46
-     *
-     * 原值 60 卡得太紧（余量只有 3~8 行），
-     * 光照差/运动模糊时读数会掉到 55 左右就漏判。
-     * 现在可以现场调，不用重新编译。
-     *
-     * 安全下限：必须 > 环内的最大值 46，否则环内会重复触发进环。
-     * 所以 min 给 48 而不是更小。
-     *
-     * 默认值改成 52（原 CFG_ISLE_ENTRY_ROWS=60）：
-     *   距非入环 17 还有 3 倍余量，误判风险低。 */
-    { "ISLE",     48,   80,      2,   0, 52 },
-    /* 2026-11-29: 左右环岛出岛角度门限分开调。
-     *
-     * 判据是 |车头相对入环朝向的偏角| < 门限 且 累计转角 >= 300 度。
-     * 门限越小 = 要求车头回正得越准才放行 = 出岛点越靠近环岛出口。
-     *
-     * 默认值来自 island.h 的 ISLAND_EXIT_DEG_R/L（25 / 10）。
-     * 改动这里之后记得同步 island.h，否则 MRS 重新编译会回到头文件的值。 */
-    { "ISL_R",    5,   60,      1,   0, 25 },  /* 右环岛出岛角度（度） */
-    { "ISL_L",    5,   60,      1,   0, 35 },  /* 左环岛出岛角度（度） */
 };
 
 /* 存储值 -> 实际值的缩放系数，和 dec 一一对应 */
 static const float g_tune_scale[TUNE_COUNT] =
 {
-    0.1f, 0.1f, 1.0f, 1.0f, 1.0f, 0.01f, 1.0f, 1.0f, 0.01f, 1.0f,
-    1.0f, 1.0f          /* ISL_R / ISL_L：存的就是度数，不需要缩放 */
+    0.1f, 0.1f, 1.0f, 1.0f, 1.0f, 0.01f, 1.0f, 1.0f, 0.01f
 };
+
 /* ---------- 屏幕交互状态 ---------- */
 static int   s_sel   = 0;
 static uint8 s_dirty = 0;
@@ -223,34 +196,6 @@ int tune_is_dirty(void)
 void tune_clear_dirty(void)
 {
     s_dirty = 0;
-}
-
-/* Boundary of one item, for validating values loaded from Flash.
- *
- * Why this exists:
- *   TUNE_COUNT grew from 9 to 10 but FLASH_PARAM_MAGIC stayed the same,
- *   so a page written by the older firmware still passes the magic check.
- *   Slot 17 was never written there and reads back as 0xFFFFFFFF = -1.
- *   Without a range check g_tune[9] stays -1, tune_get() returns -1 and
- *   the island gate becomes trivially true -- entry fires immediately on
- *   the straight and the yaw baseline is recorded far too early.
- */
-int32 tune_item_min(int idx)
-{
-    if ((idx < 0) || (idx >= TUNE_COUNT)) { return 0; }
-    return g_tune_items[idx].min;
-}
-
-int32 tune_item_max(int idx)
-{
-    if ((idx < 0) || (idx >= TUNE_COUNT)) { return 0; }
-    return g_tune_items[idx].max;
-}
-
-int32 tune_item_def(int idx)
-{
-    if ((idx < 0) || (idx >= TUNE_COUNT)) { return 0; }
-    return g_tune_items[idx].def;
 }
 
 /* ---------- 屏幕显示 ---------- */

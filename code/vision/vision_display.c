@@ -186,6 +186,20 @@ static void draw_overlay(void)
     }
 
     /* Ç°Õ°µã£º3x3 Ê®×Ö */
+    /* Cyan: measured control-only path; original red element path stays unchanged. */
+    {
+        int i, x, yy;
+        int count = track_corner_path_count();
+        for (i = 0; i < count; ++i) {
+            if (track_corner_path_point(i, &x, &yy)) {
+#if (VISION_DISP_SEL == VISION_DISP_OLED)
+                scr_point(MAP_X(x), MAP_Y(yy), 1);
+#else
+                scr_point(MAP_X(x), MAP_Y(yy), (RGB565_GREEN | RGB565_BLUE));
+#endif
+            }
+        }
+    }
     if (g_look_x >= 0) {
         uint16 lx = MAP_X(g_look_x);
         uint16 ly = MAP_Y(g_look_y);

@@ -1,7 +1,6 @@
 #include "ctrl.h"
 #include "pid.h"
 #include "chassis.h"
-#include "island.h"
 
 /*
  * 符号约定速查 (改代码前先看 ctrl.h 顶部那段)
@@ -36,6 +35,11 @@ static volatile float ctrl_cruise   = 800.0f;      /* 占位，ctrl_init 从 tune 取
 //最近一次视觉给的误差, 以及它是否可信
 static volatile float ctrl_err      = 0.0f;
 static volatile uint8 ctrl_err_valid = 0;
+static volatile uint8 ctrl_exit_phase = CTRL_EXIT_OFF;
+/* Only TIM7 writes the current scale. Main code publishes the requested phase. */
+static float ctrl_exit_scale = 1.0f;
+static volatile uint8 ctrl_corner_pct = 100;
+static float ctrl_corner_scale = 1.0f;
 
 //运行状态
 static volatile ctrl_state_enum ctrl_state = CTRL_STATE_IDLE;
@@ -63,15 +67,13 @@ void ctrl_init(void)
     //      但将来为了消除直道偏置打开 Ki 时, err_sum 已经累到几十万,
     //      一启 I 项就会瞬间打出一个巨大的转向量, 车会直接甩出去.
     //      提前限住, 以后开 I 才安全.
-    /* 环岛状态机复位。放在 PID_Init 之前，
-     * 保证任何控制参数变动都不会留下半个环岛状态。 */
-    island_init();
-
     PID_Init(&ctrl_turn_pid,
              CTRL_TURN_KP_INIT, 0.0f, 0.0f,
              (float)g_tune[TUNE_TURN_MAX], CTRL_TURN_INT_MAX, CTRL_TURN_DEAD_ZONE,
              PID_MODE_POS);
 
+    ctrl_corner_pct = 100;
+    ctrl_corner_scale = 1.0f;
     ctrl_req        = 0;
     ctrl_cruise     = tune_get(TUNE_CRUISE);
     ctrl_err        = 0.0f;
@@ -82,9 +84,17 @@ void ctrl_init(void)
     ctrl_out_left   = 0.0f;
     ctrl_out_right  = 0.0f;
     ctrl_out_turn   = 0.0f;
+    ctrl_exit_phase = CTRL_EXIT_OFF;
+    ctrl_exit_scale = 1.0f;
 }
 
 //喂入视觉误差
+void ctrl_set_exit_phase(uint8 phase)
+{
+    if (phase > CTRL_EXIT_LOST) { phase = CTRL_EXIT_OFF; }
+    ctrl_exit_phase = phase;
+}
+
 void ctrl_set_error(float err, uint8 valid)
 {
     /* NaN / Inf 兜底. 视觉侧已经清洗过, 这里再挡一次:
@@ -113,6 +123,13 @@ void ctrl_set_error(float err, uint8 valid)
 }
 
 //在线改巡航速度
+void ctrl_set_corner_speed(uint8 percent)
+{
+    if(percent < 65)percent = 65;
+    if(percent > 100)percent = 100;
+    ctrl_corner_pct = percent;
+}
+
 void ctrl_set_cruise(float rpm)
 {
     if(rpm < CTRL_CRUISE_MIN) rpm = CTRL_CRUISE_MIN;
@@ -191,6 +208,11 @@ void ctrl_tick(void)
     float turn_lim;
     float left;
     float right;
+    float exit_target = 1.0f;
+    uint8 exit_phase = ctrl_exit_phase;
+    uint8 exit_profile;
+    uint8 corner_profile = 0;
+    uint8 corner_pct = ctrl_corner_pct;
 
     //---- 0) 执行主循环送来的启动/停车请求 ----
     //放在状态机之前: 本拍请求启动, 本拍立刻开始算; 请求停车, 本拍直接
@@ -217,6 +239,7 @@ void ctrl_tick(void)
                     PID_Reset(&ctrl_turn_pid);
                     ctrl_lost_ms    = 0;
                     ctrl_ramp_ms    = 0;
+                    ctrl_exit_scale = 1.0f;
                     ctrl_state      = CTRL_STATE_RUN;
                 }
             }
@@ -229,6 +252,7 @@ void ctrl_tick(void)
                 ctrl_out_left   = 0.0f;
                 ctrl_out_right  = 0.0f;
                 ctrl_out_turn   = 0.0f;
+                ctrl_exit_scale = 1.0f;
 
                 //底盘一起停. 这里在 TIM7 上下文里, 不会和 chassis_tick 重入.
                 chassis_stop();
@@ -258,60 +282,49 @@ void ctrl_tick(void)
         }
     }
 
-    /* ---- 0.5) 环岛状态机 ----
-     *
-     * 放在这里而不是 ctrl_set_error() 里:
-     *   ctrl_set_error 由主循环每帧(约 20ms)调, 而环岛判据需要稳定节拍。
-     *   这里由 TIM7 每 4ms 调一次, 计时器 s_running_ms 才准。
-     *
-     * 放在状态判断之后而不是之前:
-     *   IDLE/STOPPED 已经 return 了, 车都没跑, 不需要推进环岛状态。
-     *
-     * 它只读 yaw、写内部状态, 不碰 moto 输出。
-     * 出岛请求由 task_track 主循环取走并转告视觉。
-     */
-    island_tick();
-
-    //---- 1) 速度规划 (丢线时也要, 否则会超速) ----
-    base = ctrl_cruise;
-    /* 环岛速度缩放：RUNNING 75%、AFTER 85%->100%。
-     * 视觉的 g_speed_pct 从来没接到这里过，环岛降速一直是断的，
-     * 这里把它补上。 */
-    base *= island_get_speed_scale();
+    //---- 1) 速度规划 (丢线时也要, 所以先算) ----
+    switch (exit_phase) {
+    case CTRL_EXIT_TRACK: exit_target = CTRL_EXIT_TRACK_SCALE; break;
+    case CTRL_EXIT_HOLD:  exit_target = CTRL_EXIT_HOLD_SCALE; break;
+    case CTRL_EXIT_LOST:  exit_target = CTRL_EXIT_LOST_SCALE; break;
+    default: break;
+    }
+    /* Do not accelerate out of an exit profile while vision is still invalid. */
+    if (exit_phase == CTRL_EXIT_OFF && ctrl_exit_scale < 0.999f && !ctrl_err_valid) {
+        exit_target = CTRL_EXIT_HOLD_SCALE;
+    }
+    if (ctrl_exit_scale > exit_target) {
+        ctrl_exit_scale -= CTRL_EXIT_SCALE_DOWN;
+        if (ctrl_exit_scale < exit_target) { ctrl_exit_scale = exit_target; }
+    } else if (ctrl_exit_scale < exit_target) {
+        ctrl_exit_scale += CTRL_EXIT_SCALE_UP;
+        if (ctrl_exit_scale > exit_target) { ctrl_exit_scale = exit_target; }
+    }
+    exit_profile = (uint8)(exit_phase != CTRL_EXIT_OFF || ctrl_exit_scale < 0.999f);
+    base = ctrl_cruise * ctrl_exit_scale;
+    if (exit_profile && base < CTRL_WHEEL_MIN_RPM) { base = CTRL_WHEEL_MIN_RPM; }
+    /* No change at all when the corner request is off or exit owns speed. */
+    if(!exit_profile && corner_pct < 100) {
+        float target = (float)corner_pct * 0.01f;
+        corner_profile = 1;
+        if(ctrl_corner_scale > target) {
+            ctrl_corner_scale -= 0.01f;
+            if(ctrl_corner_scale < target)ctrl_corner_scale = target;
+        } else {
+            ctrl_corner_scale += 0.004f;
+            if(ctrl_corner_scale > target)ctrl_corner_scale = target;
+        }
+        base *= ctrl_corner_scale;
+        if(base < CTRL_WHEEL_MIN_RPM)base = CTRL_WHEEL_MIN_RPM;
+    } else {
+        ctrl_corner_scale = 1.0f;
+    }
 
 
     //---- 2) 丢线判定与转向决策 ----
     if(!ctrl_err_valid)
     {
-        /* ---- 出岛期间暂停丢线计时（2026-11-29）----
-         *
-         * 问题：
-         *   ISLAND_ST_AFTER 阶段转向完全由 yaw 角度环驱动
-         *   （island_get_turn_blend() 返回 w = 1.0，第 3.5 步会把
-         *   turn 整个替换成 yaw_turn）。这段时间根本不需要视觉。
-         *   但视觉若恰好丢了 3 秒线，ctrl_lost_ms 照样累加，
-         *   然后 chassis_stop() 把车停在出口 —— 而角度环正好好工作着。
-         *
-         * 做法：
-         *   角度环全权接管（w >= 1.0）时不计时、不累加、不刹车。
-         *   一旦进 HANDOFF（w 从 1 线性降到 0），视觉开始参与，
-         *   计时立即恢复 —— 那时确实需要视觉了。
-         *
-         * 安全性：
-         *   AFTER 阶段有 ISLAND_AFTER_MAX_MS 硬上限兜底，
-         *   角度环收敛不了也会强制进 HANDOFF，不会无限不刹车。
-         *   TEST（角度环测试页）虽然 w 也是 1，但它一直喂 valid=1，
-         *   不会走进这个分支。
-         *
-         * 传 NULL 只取权重，避免和第 3.5 步重复（该函数无副作用）。 */
-        {
-            uint8 yaw_driving = (island_get_turn_blend(0) >= 1.0f) ? 1 : 0;
-
-            if (!yaw_driving)
-            {
-                ctrl_lost_ms += CTRL_PERIOD_MS;
-            }
-        }
+        ctrl_lost_ms += CTRL_PERIOD_MS;
 
         if(ctrl_lost_ms >= CTRL_LOST_STOP_MS)
         {
@@ -346,7 +359,8 @@ void ctrl_tick(void)
             //此时 PID 状态已无意义, 重置防止恢复时输出跳变.
             /* 保持转向惯性：前一次的转向量按 15% 衰减，
              * 而不是直接归零。拐弯中丢时扔线，有转向惯性才能找回来。 */
-            turn = ctrl_out_turn * 0.85f;
+            /* Retain the measured exit direction while slowing; normal loss is unchanged. */
+            turn = ctrl_out_turn * (exit_profile ? CTRL_EXIT_LOST_TURN_DECAY : 0.85f);
             base *= CTRL_LOST_SLOW_RATIO;
 
         }
@@ -391,33 +405,6 @@ void ctrl_tick(void)
     /* PID 输出兜底: KP/KI/KD 万一被 VOFA 设成异常值, 或者 err 里
      * 混进了 NaN, turn 可能就是脏的. 这里再挡一次, 保证下发给底盘的
      * 一定是有限数. */
-    /* ---- 3.5) 环岛出岛转向覆盖（学学长 CMD_AFTER）----
-     *
-     * 出岛后 250ms 内，视觉看到的是环岛出口的弧线，err 会指向弧线方向。
-     * 这段时间改用 yaw 闭环把车头拉回"入环前的朝向"，直行穿出去。
-     *
-     * 混合权重 w：
-     *   0   = 纯视觉（正常巡线 / 环内）
-     *   1   = 纯 yaw 锁定（出岛中）
-     * yaw_turn 自己会在最后 100ms 线性衰减，所以交接是连续的。
-     */
-    {
-        float yaw_turn = 0.0f;
-        float w = island_get_turn_blend(&yaw_turn);
-
-        if (w > 0.0f)
-        {
-            if (w >= 1.0f)
-            {
-                turn = yaw_turn;            /* 纯 yaw 锁定 */
-            }
-            else
-            {
-                turn = turn * (1.0f - w) + yaw_turn * w;
-            }
-        }
-    }
-
     if(!(turn == turn))
     {
         turn = 0.0f;
@@ -426,7 +413,7 @@ void ctrl_tick(void)
     if(turn < -1.0e6f) turn = -1.0e6f;
 
     // Limit steering differential around the fixed cruise target.
-    turn_lim = ctrl_cruise - CTRL_INNER_WHEEL_MIN_RPM;
+    turn_lim = ((exit_profile || corner_profile) ? base : ctrl_cruise) - CTRL_INNER_WHEEL_MIN_RPM;
     if(turn_lim < 0.0f)
     {
         turn_lim = 0.0f;

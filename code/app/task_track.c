@@ -4,7 +4,6 @@
 #include "algorithm/chassis.h"
 #include "algorithm/ctrl.h"
 #include "algorithm/tune.h"
-#include "algorithm/island.h"
 #include "task_vofa.h"
 
 #include "vision/vision.h"
@@ -279,10 +278,15 @@ static void track_draw_info(void)
     {
         n = track_put_str(buf, n, (VIS_OUT->err_valid) ? " +" : " -");
 
-        if (VIS_OUT->island_on)         { n = track_put_str(buf, n, "I"); }
+        if (VIS_OUT->island_on)         { n = track_put_str(buf, n, track_island_exit_status()); }
         else if (VIS_OUT->elem == 1)    { n = track_put_str(buf, n, "C"); }
         else if (g_corner_dir > 0)      { n = track_put_str(buf, n, "R"); }
         else if (g_corner_dir < 0)      { n = track_put_str(buf, n, "L"); }
+        else if(g_corner_path_state == 1) { n = track_put_str(buf, n, "A"); }
+        else if(g_corner_path_state == 2) { n = track_put_str(buf, n, "T"); }
+        else if(g_corner_path_state == 3) { n = track_put_str(buf, n, "H"); }
+        else if(g_corner_path_state == 4) { n = track_put_str(buf, n, "M"); }
+        else if(g_corner_path_state == 5) { n = track_put_str(buf, n, "P"); }
         else                            { n = track_put_str(buf, n, "N"); }
     }
 
@@ -545,33 +549,22 @@ void task_track_run(void)
      * 不会再出现"屏幕显示 20、实际还是 4"的情况。 */
     VIS_BIAS_SET((int)tune_get(TUNE_THRE_BIAS));
 
-    /* ---- 环岛状态机：视觉 <-> 控制的桥 ----
-     *
-     * 两个方向的数据:
-     *   1) 视觉 -> 状态机: "我在环里" + 左/右。
-     *      状态机只在 IDLE 时拿它记 yaw 起点，进环后自己管退出。
-     *   2) 状态机 -> 视觉: "我判出岛了"。
-     *      取走请求并调 vision_island_exit()，让视觉清掉咬线状态。
-     *
-     * 为什么放主循环而不是 ctrl_tick:
-     *   vision_island_exit() 会改一堆视觉全局量，
-     *   在 TIM7 中断里改会和主循环的图像处理打架（撕裂读）。
-     *   这里改，和视觉处理同在主循环，天然互斥。
-     */
-    island_set_vision_on(VIS_OUT->island_on);
-    island_set_side(VIS_OUT->elem_side);
-
-    /* Island handoff gate: report the vision quality so island.c can
-     * decide whether it is safe to hand control back. */
-    island_set_vision_probe(track_is_valid(), (int)g_look_x);
-
-    if (island_take_exit_request())
-    {
-        vision_island_exit();
-    }
-
     //---- 喂视觉误差 ----
     //每圈都喂, 即使停车也喂: 让视觉始终跑着, 启动时第一帧就有数据
+    /* Apply reduced speed only after an exit line has taken over. */
+    {
+        uint8 exit_phase = CTRL_EXIT_OFF;
+        switch (g_island_exit_state) {
+        case VISION_EXIT_TRACK:
+        case VISION_EXIT_READY: exit_phase = CTRL_EXIT_TRACK; break;
+        case VISION_EXIT_HOLD:  exit_phase = CTRL_EXIT_HOLD; break;
+        case VISION_EXIT_LOST:  exit_phase = CTRL_EXIT_LOST; break;
+        default: break;
+        }
+        ctrl_set_exit_phase(exit_phase);
+    }
+    /* Never slow or steer for a corner while another element/candidate owns control. */
+    ctrl_set_corner_speed((uint8)(elem_corner_boost_allowed() ? g_corner_speed_pct : 100));
     ctrl_set_error(track_vision_err(), track_is_valid());
 
     //---- 控制节拍 ----

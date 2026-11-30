@@ -18,6 +18,27 @@
 #include "zf_common_headfile.h"
 #include "vision_cfg.h"
 
+extern int g_exit_active;
+enum {
+    VISION_EXIT_OFF = 0,
+    VISION_EXIT_GUARD,
+    VISION_EXIT_SEARCH,
+    VISION_EXIT_CANDIDATE,
+    VISION_EXIT_TRACK,
+    VISION_EXIT_HOLD,
+    VISION_EXIT_READY,
+    VISION_EXIT_LOST
+};
+extern int g_island_exit_state;
+extern int g_island_exit_reason;
+extern int g_island_exit_support;
+void track_island_exit_observe(int allow_takeover);
+const char *track_island_exit_status(void);
+void track_island_exit_update(int search);
+int track_island_exit_ready(void);
+int track_island_exit_steer(float previous_err);
+float vision_island_error_push(void);
+
 #define V_W         (MT9V03X_W)         /* Í¼Ïñ¿í 188 */
 #define V_H         (MT9V03X_H)         /* Í¼Ïñ¸ß 120 */
 #define V_MAX_RUN   (8)                 /* Ã¿ÐÐ×î¶à¼ÇÂ¼¼¸¶Î°× */
@@ -79,11 +100,7 @@ extern int   g_lost_cnt;                            /* Á¬Ðø¶ªÏßÖ¡Êý */
 extern int g_elem;              /* 0 ÎÞ / 1 Ê®×Ö / 3 »·µº */
 extern int g_elem_side;         /* ·ÖÖ§ÔÚÄÄ²à£º-1 ×ó / +1 ÓÒ / 0 ÎÞ */
 extern int g_prefer_side;       /* ±¾Ö¡ÅÀÏßµÄÆ«ºÃ²à£¨0=ÖÐÁ¢£© */
-extern int g_exit_active;
-extern int g_exit_x;
-extern int g_exit_hits;
 extern int g_island_on;         /* ÊÇ·ñ´¦ÓÚ»·µº¹ý³ÌÖÐ */
-extern int g_island_frames;     /* Frames since island entry */
 extern int g_island_side;       /* »·µº×ßµÄÊÇÄÄÒ»²à */
 extern int g_fork_rows;         /* ±¾Ö¡"Ö÷Ïß¼ÌÐø+·ÖÖ§"µÄÐÐÊý£¨µ÷ÊÔÓÃ£© */
 extern int g_isle_rows;         /* ±¾Ö¡"Á½²à¼Ð»÷"µÄÐÐÊý£¨µ÷ÊÔÓÃ£© */
@@ -175,23 +192,26 @@ void img_binarize_runs(int thre);               /* ¶þÖµ»¯ + 3x3 È¥Ôë + ÖðÐÐÌá¶Î£
 
 /* vision_track.c */
 int  track_build(int prefer_side);              /* ÅÀÏß£¬·µ»ØÊÇ·ñ¸úµ½Ïß */
+int elem_corner_boost_allowed(void); /* Read-only eligibility query. */
+int track_corner_boost(int normal_before, float previous_err);
+int elem_corner_block_reason(void);
+extern int g_corner_speed_pct;
+extern int g_corner_bend_distance;
+extern int g_corner_reject_reason;
+extern int g_corner_last_reject;
+extern int g_corner_boost_dir;
+extern int g_corner_boost_points;
+extern int g_corner_path_state;
+extern int g_corner_control_points;
+extern int g_corner_control_valid;
+int track_corner_path_count(void);
+int track_corner_path_point(int index, int *x, int *y);
 void track_steer(void);                         /* ËãÇ°Õ°µãÓë×ªÏòÎó²î */
 int  track_ref_x(int y);                        /* Ä³ÐÐµÄ"²Î¿¼ x"£¨ÎÞÐ§ÐÐÓÃÍâÍÆ£© */
 
 /* vision_element.c */
 void elem_reset(void);                          /* ×´Ì¬ÇåÁã£¨³õÊ¼»¯ / ÇÐÍ¼Ê±ÓÃ£© */
 void elem_update(void);                         /* Ã¿Ö¡ÔªËØÅÐ¶¨ + ×´Ì¬»ú */
-
-/* --------------------------------------------------------------------------
- * »·µºÍË³ö£¨¿ØÖÆ²ã -> ÊÓ¾õ£©
- * --------------------------------------------------------------------------
- * »·µºÊ²Ã´Ê±ºòËã"×ªÍêÒ»È¦"ÊÇ¹ßÐÔÎÊÌâ£¬Í¼Ïñ¿´²»¼û×Ô¼ºÈÆÁË¶à¾Ã¡£
- * ËùÒÔ³öµºÅÐ¶¨·ÅÔÚ¿ØÖÆ²ã£¨algorithm/island.c£¬ÓÃÍÓÂÝ yaw£©¡£
- * ¿ØÖÆ²ãÅÐÍêºóµ÷Õâ¸öº¯Êý£¬ÊÓ¾õÁ¢¿ÌÇåµô g_island_on ºÍÒ§Ïß×´Ì¬£¬
- * Ôçµã½»»ØÕý³£Ñ²Ïß ¡ª¡ª ²»µÈÊÓ¾õ×Ô¼ºµÄÖ¡¼ÆÊý¶µµ×¡£
- *
- * Ð§¹ûµÈÍ¬ÓÚ×ÔÈ»×ßµ½ CFG_ISLAND_MAX_FRAME ³¬Ê±£¬µ«Á¢¿ÌÉúÐ§¡£ */
-void vision_island_exit(void);
 
 /* vision_display.c */
 void disp_init(void);                           /* ÆÁÄ»³õÊ¼»¯£¨TFT180 »ò OLED£© */

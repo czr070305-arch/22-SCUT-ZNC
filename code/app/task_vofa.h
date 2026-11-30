@@ -40,7 +40,7 @@
 //编译期开关
 //1 = 调参固件, 0 = 比赛固件(不读串口不发波形, 主循环里等于空函数)
 //调完参数记得改回 0 再烧比赛固件
-#define VOFA_ENABLE             (0)
+#define VOFA_ENABLE             (1)
 
 //单条命令最大长度(含结尾 \0)
 #define VOFA_CMD_MAX_LEN        (40)

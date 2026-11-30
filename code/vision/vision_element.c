@@ -17,18 +17,10 @@
  *      所以环岛靠"梭形"轮廓识别，不靠单行。
  * ========================================================================== */
 #include "vision.h"
-#include "vision_element.h"
-#include "algorithm/tune.h"    /* tune_get: 可现场调的环岛门槛 */
 
 int g_elem = 0;
 int g_elem_side = 0;
 int g_prefer_side = 0;
-int g_exit_active = 0;
-int g_exit_x = -1;
-int g_exit_hits = 0;
-static int s_exit_stable = 0;
-static int s_isle_in_ring = 0;    /* 已确认开进环里（fork_rows 跌到低位过） */
-static int s_exit_high    = 0;    /* 出口高位连续帧计数 */
 int g_island_on = 0;
 int g_island_side = 0;
 int g_lap = 1;
@@ -51,33 +43,42 @@ static int s_cd = 0;                /* 元素冷却（帧） */
 static int s_corner_dir_last = 0;   /* 上一帧的 g_corner_dir */
 static int s_corner_frames   = 0;   /* 连续同方向的帧数 */
 static int s_isle_quiet = 0;        /* 环岛里双线消失帧数 */
-int g_island_frames = 0;     /* 在环岛里的帧数 */
+static int s_island_frames = 0;     /* 在环岛里的帧数 */
 static int s_island_force = 0;      /* 进岛后还需要"强制咬边"的帧数 */
 static int s_isle_hit = 0;
+static int s_isle_exit_armed = 0;
+/* Exit admission depends on the entry phase, not disappearance of both lines. */
 static int s_isle_candidate_side = 0;
 static int s_fork_hit = 0;
 static int s_isle_cool = 0;          /* 出岛后的冷却帧数 */          /* 分叉形态连续命中帧数（环岛入口去抖） */          /* 环岛连续命中帧数（去抖） */
 
-/* s_sep[] / s_br[] 已移到 vision_feature.c（见 vision_element.h） */
+/* 逐行的形态缓存：s_sep[y]=两线间距；s_br[y]=支线相对参考点的偏移（0=无） */
+static int s_sep[V_H];
+static int s_br[V_H];
 
+static int path_x_at(int y);         /* 定义在后面（插值参考点） */
 
+static int v_abs(int v)
+{
+    return (v < 0) ? -v : v;
+}
 
-
-/////////////////////////  Exit tracking  //////////////////////////
-
-/////////////////////////  Element state  //////////////////////////
+static int v_sign(int v)
+{
+    if (v > 0) {
+        return 1;
+    }
+    if (v < 0) {
+        return -1;
+    }
+    return 0;
+}
 
 void elem_reset(void)
 {
     g_elem = 0;
     g_elem_side = 0;
     g_prefer_side = 0;
-    g_exit_active = 0;
-    g_exit_x = -1;
-    g_exit_hits = 0;
-    s_exit_stable = 0;
-    s_isle_in_ring = 0;
-    s_exit_high = 0;
     g_island_on = 0;
     g_island_side = 0;
     g_lap = 1;
@@ -88,7 +89,7 @@ void elem_reset(void)
     g_cross_rows = 0;
     s_cd = 0;
     s_isle_quiet = 0;
-    g_island_frames = 0;
+    s_island_frames = 0;
     s_island_force = 0;
     s_isle_hit = 0;
     s_isle_candidate_side = 0;
@@ -96,43 +97,6 @@ void elem_reset(void)
     g_state = 0;
     g_state_frames = 0;
     g_speed_pct = 100;
-}
-
-/* --------------------------------------------------------------------------
- * 环岛退出（控制层调用）
- * --------------------------------------------------------------------------
- * 何时调用:
- *   algorithm/island.c 用陀螺 yaw 判定"已绕过一圈"后，
- *   task_track.c 每帧检查 island_take_exit_request()，读到就调这里。
- *
- * 做什么:
- *   把环岛相关的状态全部清干净，等价于自然走到超时分支。
- *   清完后 g_prefer_side 归 0，视觉回到普通巡线，
- *   下一帧 track_build() 就会按双边线重新算中线。
- *
- * 为什么要外部触发而不是视觉自己判:
- *   "绕了多远"是惯性量，图像只能看到脚下几行线。
- *   环岛里视野遮挡严重，凭图像判断何时出岛不可靠 ——
- *   实测环内 err 幅值 84px，视觉自己都稳不住。
- * -------------------------------------------------------------------------- */
-void vision_island_exit(void)
-{
-    g_island_on    = 0;
-    g_island_side  = 0;
-    g_prefer_side  = 0;
-    g_island_frames = 0;
-    s_isle_quiet   = 0;
-    s_island_force = 0;
-    s_isle_in_ring = 0;
-    s_exit_high    = 0;
-    s_exit_stable  = 0;
-    g_exit_active  = 0;
-    g_exit_x       = -1;
-    g_exit_hits    = 0;
-
-    /* 冷却，防止刚出环又被自己识别进去 */
-    s_isle_cool = CFG_ISLE_COOLDOWN;
-    s_cd        = CFG_ELEM_CD;
 }
 
 /* --------------------------------------------------------------------------
@@ -153,7 +117,7 @@ static int detect_cross(void)
     }
 
     for (y = y_lo; y < V_H - 5; y++) {
-        int ref = feat_path_x_at(y);
+        int ref = path_x_at(y);
 
         for (i = 0; i < g_run_num[y]; i++) {
             int w = g_runs[y][i].r - g_runs[y][i].l + 1;
@@ -187,7 +151,184 @@ static int detect_cross(void)
     return rows;
 }
 
+/* --------------------------------------------------------------------------
+ * 某行的"参考 x"：优先用跟踪点；没有就【线性插值】上下两行，
+ * 而不是拿顶部斜率一路外推。
+ *
+ * ★ 2026-11-20：外推在"路径只剩几行"时会把参考点甩到画面外几十像素，
+ *   于是顶部的白板/格纹随便一段都能落进 11~42px 的"支线"窗口里，
+ *   假岔路、假环岛基本都是这么来的。
+ * -------------------------------------------------------------------------- */
+static int path_x_at(int y)
+{
+    int i;
+    int ya = -1;
+    int yb = -1;
 
+    if (y < 0) {
+        y = 0;
+    }
+    if (y >= V_H) {
+        y = V_H - 1;
+    }
+    if (g_mid_line[y] >= 0) {
+        return g_mid_line[y];
+    }
+    for (i = y + 1; i < V_H; i++) {
+        if (g_mid_line[i] >= 0) {
+            yb = i;
+            break;
+        }
+    }
+    for (i = y - 1; i >= 0; i--) {
+        if (g_mid_line[i] >= 0) {
+            ya = i;
+            break;
+        }
+    }
+    if ((yb >= 0) && (ya >= 0)) {
+        int xb = g_mid_line[yb];
+        int xa = g_mid_line[ya];
+
+        return xb + (xa - xb) * (yb - y) / (yb - ya);
+    }
+    if (yb >= 0) {
+        return g_mid_line[yb];
+    }
+    if (ya >= 0) {
+        return g_mid_line[ya];
+    }
+    return track_ref_x(y);
+}
+
+/* --------------------------------------------------------------------------
+ * 第一遍：把每一行的"形态"量化
+ *   s_sep[y] = 最近两段窄白之间的间距（只有一段白时为 0）
+ *   s_br[y]  = 支线相对参考点的偏移（无支线时为 0）
+ * 单线的赛道上，绝大多数行 s_sep=0、s_br=0；只有元素处会出现非零。
+ * -------------------------------------------------------------------------- */
+static void probe_rows(void)
+{
+    int y, i;
+    int y_lo;
+
+    for (y = 0; y < V_H; y++) {
+        s_sep[y] = 0;
+        s_br[y] = 0;
+    }
+    if (g_path_top < 0) {
+        return;                             /* 本帧没路径：不判元素，免得对着白板判 */
+    }
+
+    /* ★ 只探"路径顶部再往上 CFG_ELEM_EXTRA_ROWS 行"这一带，且不低于
+     *   CFG_TRACK_TOP。再往上没有跟踪点，参考位置只能外推，而画面顶部
+     *   是赛道外的白板/格纹——假岔路、假环岛绝大多数来自那几行。 */
+    y_lo = g_path_top - CFG_ELEM_EXTRA_ROWS;
+    if (y_lo < CFG_TRACK_TOP) {
+        y_lo = CFG_TRACK_TOP;
+    }
+
+    for (y = V_H - 3; y >= y_lo; y--) {
+        int ref;
+        int near_d = 999;
+        int narrow = 0;
+
+        if (g_run_num[y] < 2) {
+            continue;
+        }
+        ref = path_x_at(y);
+
+        for (i = 0; i < g_run_num[y]; i++) {
+            int w = g_runs[y][i].r - g_runs[y][i].l + 1;
+            int c;
+            int ad;
+
+            if ((w < CFG_RUN_W_MIN) || (w > CFG_RUN_W_MAX_NARROW)) {
+                continue;
+            }
+            narrow++;
+            c = (g_runs[y][i].l + g_runs[y][i].r) / 2;
+            ad = v_abs(c - ref);
+            if (ad < near_d) {
+                near_d = ad;
+            }
+        }
+        if (narrow < 2) {
+            continue;
+        }
+
+        /* ★ 2026-11-20 改：环岛的判据是"参考点【两侧】各有一段线"，
+         *   而不是"最近的两段线间距"。
+         *   环岛入口：主线在中间，岛的近边在一侧、远边在另一侧——
+         *   实测第 58 帧就是 3 段（58 / 101 / 148），旧判据取"最近两段"
+         *   得到 101 和 58，参考点自己把一侧占掉了，间距永远算不出来，
+         *   所以环岛经常"没进去"。 */
+        {
+            int cl = -1;
+            int cr = -1;
+            int dl = 9999;
+            int dr = 9999;
+
+            for (i = 0; i < g_run_num[y]; i++) {
+                int w = g_runs[y][i].r - g_runs[y][i].l + 1;
+                int c;
+
+                if ((w < CFG_RUN_W_MIN) || (w > CFG_RUN_W_MAX_NARROW)) {
+                    continue;
+                }
+                c = (g_runs[y][i].l + g_runs[y][i].r) / 2;
+                if (c < (ref - 2)) {
+                    if ((ref - c) < dl) {
+                        dl = ref - c;
+                        cl = c;
+                    }
+                } else if (c > (ref + 2)) {
+                    if ((c - ref) < dr) {
+                        dr = c - ref;
+                        cr = c;
+                    }
+                }
+            }
+            if ((cl >= 0) && (cr >= 0)) {
+                int sep = cr - cl;
+
+                if ((sep >= CFG_ISLE_SEP_MIN) && (sep <= CFG_ISLE_SEP_MAX)) {
+                    s_sep[y] = sep;
+                }
+            }
+        }
+
+        /* 支线：主线接得上（距参考点近），另有一段在 11~42 px 之外 */
+        if (near_d <= CFG_FORK_REF_TOL) {
+            int bd = 0;
+            int bs = 0;
+
+            for (i = 0; i < g_run_num[y]; i++) {
+                int w = g_runs[y][i].r - g_runs[y][i].l + 1;
+                int c;
+                int d;
+                int ad;
+
+                if ((w < CFG_RUN_W_MIN) || (w > CFG_RUN_W_MAX_NARROW)) {
+                    continue;
+                }
+                c = (g_runs[y][i].l + g_runs[y][i].r) / 2;
+                d = c - ref;
+                ad = v_abs(d);
+                if ((ad < CFG_BRANCH_MIN_D) || (ad > CFG_BRANCH_MAX_D)) {
+                    continue;
+                }
+                if (ad > bd) {
+                    bd = ad;
+                    bs = v_sign(d);
+                }
+            }
+            if (bd > 0) {
+                s_br[y] = bs * bd;
+            }
+        }
+    }
+}
 
 /* --------------------------------------------------------------------------
  * 环岛入口：参考点【两侧都有线】连续多少行
@@ -389,11 +530,13 @@ static int unified_island_side(int fallback)
     return (dx > 0) ? 1 : -1;
 }
 
-static void island_enter(int side)
+#include "vision_island_entry.inc"
+
+static void island_enter(int side, int wedge_confirmed)
 {
     /* 2026-11-24: 统一重算方向，优先用路径弯曲方向。
      * 原来直接信 find_island / find_fork 的方向，两者符号可能相反。 */
-    side = unified_island_side(side);
+    if (!wedge_confirmed) { side = unified_island_side(side); }
     if (side == 0) { side = 1; }    /* 兜底：都判不出时默认右转 */
     g_island_on = 1;
     /* side 的取法：配置里强制（±1）就用配置，否则用"车已经走上的那一边" */
@@ -404,12 +547,41 @@ static void island_enter(int side)
     } else {
         g_island_side = 1;
     }
-    g_island_frames = 0;
+    s_island_frames = 0;
     s_isle_quiet = 0;
     s_island_force = CFG_ISLAND_FORCE;
+    s_isle_exit_armed = 0;
+    track_island_exit_update(0);
+    s_wedge_hits = 0;
     g_elem = 3;
     g_elem_side = g_island_side;
     g_prefer_side = g_island_side;
+}
+
+/* Return the unsigned push for the current island phase. */
+float vision_island_error_push(void)
+{
+    int fade_frame;
+    float progress;
+
+    if (!g_island_on || g_exit_active) {
+        return 0.0f;
+    }
+
+    /* Preserve the entry push for CFG_ISLAND_FORCE processed frames. */
+    fade_frame = s_island_frames - CFG_ISLAND_FORCE;
+    if (fade_frame <= 0) {
+        return CFG_ISLE_ERR_PUSH;
+    }
+
+    /* This branch also handles a zero-length fade without division. */
+    if (fade_frame >= CFG_ISLE_PUSH_FADE_FRAMES) {
+        return CFG_ISLE_RUN_ERR_PUSH;
+    }
+
+    progress = (float)fade_frame / (float)CFG_ISLE_PUSH_FADE_FRAMES;
+    return CFG_ISLE_ERR_PUSH
+         + (CFG_ISLE_RUN_ERR_PUSH - CFG_ISLE_ERR_PUSH) * progress;
 }
 
 static void elem_update_core(void)
@@ -419,9 +591,9 @@ static void elem_update_core(void)
     int fork_side = 0;
     int isle_side = 0;
 
-    feat_probe_rows();
-    fork_rows = find_fork(&fork_side);      //找分叉特征
-    isle_rows = find_island(&isle_side);    //找环特征
+    probe_rows();
+    fork_rows = find_fork(&fork_side);
+    isle_rows = find_island(&isle_side);
     {
         int sep_run = count_sep_run();
 
@@ -444,29 +616,12 @@ static void elem_update_core(void)
 
     /* 元素去抖：单帧误判会让 g_prefer_side 突然打向一边（车抽一下），
      * 所以要求连续几帧都判出来。 */
-    if ((g_cross_rows < 2) && (fork_rows >= (int)tune_get(TUNE_ISLE_ROWS))) {
+    if ((g_cross_rows < 2) && (fork_rows >= CFG_ISLE_ENTRY_ROWS)) {
         if (s_fork_hit < 1000) {
             s_fork_hit++;
         }
     } else {
-        /* 漏一帧不清零，扣一分（2026-11-26 改）
-         *
-         * 原代码是 s_fork_hit = 0，硬清零。
-         * 问题：高速通过入口时特征会在阈值附近抖动，
-         * 序列变成 1,0,1,0,1,0...，永远到不了 CFG_FORK_CONFIRM=2，
-         * 车就直接开过去了（"速度快路过环岛不进去"）。
-         *
-         * 改成扣分制后：
-         *   帧序列 1,0,1,0,1  => 分数 1,0,1,0,1
-         *   帧序列 1,1,0,1,1  => 分数 1,2,1,2,3  能确认
-         * 只要"满足的帧比不满足的多"，就能累积到阈值。
-         *
-         * 为什么用 -1 而不是衰减：
-         *   衰减(如 x0.8)会让分数永远达不到整数阈值，行为不直观。
-         *   每次漏帧扣 1，语义清晰：净胜 2 帧即可确认。 */
-        if (s_fork_hit > 0) {
-            s_fork_hit--;
-        }
+        s_fork_hit = 0;
     }
     // 十字帧中断环岛确认，方向变化时从当前帧重新累计
     if ((g_cross_rows < 2) && (isle_rows >= CFG_ISLE_MIN_ROWS)) {
@@ -478,15 +633,8 @@ static void elem_update_core(void)
             s_isle_hit++;
         }
     } else {
-        /* 同上：漏帧扣分，不硬清零。
-         *
-         * 侧向（s_isle_candidate_side）也不再清 ——
-         * 环岛入口那几帧 isle_side 左右翻是常见的（分叉特征在两侧都认），
-         * 每次翻都重置 s_isle_hit 等于把累积全扔掉。
-         * 侧向变了在上面的 if 里已经重置过了，这里不必再动。 */
-        if (s_isle_hit > 0) {
-            s_isle_hit--;
-        }
+        s_isle_hit = 0;
+        s_isle_candidate_side = 0;
     }
 
     g_elem = 0;
@@ -494,42 +642,16 @@ static void elem_update_core(void)
 
     /* ====================== 已在环岛里 ====================== */
     if (g_island_on) {
-
         g_elem = 3;
         g_elem_side = g_island_side;
-        g_island_frames++;
+        s_island_frames++;
 
-        /* ------------------------------------------------------------------
-         * 咬边策略（2026-11-25 简化版）
-         *
-         * 入岛靠咬边把车拉进环里，但一直咬边会持续把车往岛内侧拽，
-         * 实测环内 err 中位数 84px，姿态很难看，也谈不上"正常巡线"。
-         *
-         * 所以入岛满 CFG_ISLE_BITE_FRAMES 帧就把 prefer_side 松开，
-         * 之后完全交给普通巡线：爬线只认"离上一帧最近的那条线"，
-         * 车自然沿着当前那条边走。
-         *
-         * 出岛时外侧直线一旦进视野，它在画面上是离当前跟踪点最近的那条，
-         * 爬线的连续性会自己接上去，不需要额外的"出口检测"。
-         *
-         * 出口接管（g_exit_active）以及基于 fork_rows 的分叉判据已全部停用：
-         * 实测两次跑车 fork 峰值分别是 46 和 27，不稳定，不可靠。
-         * ------------------------------------------------------------------ */
-        if (g_island_frames < CFG_ISLE_BITE_FRAMES) {
-            g_prefer_side = g_island_side;      /* 入岛初期：咬边把车拉进环 */
-        } else {
-            /* 之后全程反向引导：外环线一旦在画面里出现（该行有 2 段白），
-             * find_run_prefer 会立刻切过去；只有内环时（1 段白）完全不影响巡线。
-             * 所以不需要知道环多大，也不需要任何时间/距离判据。
-             * 与开源工程 CIRCLE_OUT 状态的做法一致。 */
-            g_prefer_side = 0;
-        }
-
-        /* 给遥测保留的占位状态，恒为 0（出口接管已停用） */
-        g_exit_active = 0;
-        s_exit_high   = 0;
-        s_isle_in_ring = 1;
-
+        /* 进岛初期"强制咬边"，把车拉进岛；之后交给连续性跟踪，
+         * 免得把岛对岸那条线当成自己的线（那样会横穿岛，罚 30 s）。 */
+        /* 整个环岛过程都保持"咬边"。以前只在头十几帧强制，之后放手，
+         * 车会骑回主线直着穿过去。配合 find_run_prefer 已改成取最近支线，
+         * 全程咬边只是贴着当前这条边，不会去够对岸。 */
+        g_prefer_side = g_island_side;
         if (s_island_force > 0) {
             s_island_force--;
         }
@@ -542,43 +664,26 @@ static void elem_update_core(void)
             s_isle_quiet = 0;
         }
 
-        /* 出岛判据（2026-11-25 简化）
-         *
-         * 只保留两条：
-         *   1) 圈的轮廓消失（isle=0 且 fork<=1）连续 CFG_ISLAND_QUIET 帧
-         *      且路径看得够远（CFG_ISLAND_EXIT_ROWS）
-         *   2) 兜底超时 CFG_ISLAND_MAX_FRAME
-         *
-         * 去掉的：
-         *   - s_exit_stable：出口接管已停用，恒为 0，永远不会成立
-         *   - g_cross_rows >= 2：环岛出口偶尔会被误判成十字，
-         *     这条一旦命中就会在环里直接退出，反而害事
-         *
-         * g_lost_cnt >= 10 保留：真丢线了必须能退出来，否则会一直咬边。 */
-        /* 出岛判据（2026-11-26 降级为兜底）
-         *
-         * 真正负责出岛的是控制层 algorithm/island.c：它用陀螺 yaw
-         * 算"相对入环起点转了多少度"，转到 360 度附近就调
-         * vision_island_exit() 通知这里退出。
-         *
-         * 这里只保留兜底，防止控制层失效时车永远卡在环岛状态：
-         *   1) 长时间丢线（g_lost_cnt >= 10）  —— 视觉自己已经瞎了
-         *   2) 帧数超时（CFG_ISLAND_MAX_FRAME）—— 控制层没反应
-         *
-         * 删掉 g_island_frames >= CFG_ISLAND_MIN_FRAME 这条：
-         *   那个值现在是 2，等于"进环 2 帧就退出"，会把正常环岛掐断。 */
-        if ((g_lost_cnt >= 30) ||
-            (g_island_frames > CFG_ISLAND_MAX_FRAME)) {
-            g_exit_active = 0;
-            g_exit_x = -1;
-            g_exit_hits = 0;
-            s_exit_stable = 0;
-            s_isle_in_ring = 0;
-            s_exit_high = 0;
+        if (CFG_EXIT_HANDOFF_ENABLE) {
+            /* Observe on every island frame. Protect the existing entry and bias fade. */
+            s_isle_exit_armed =
+                s_island_frames >= CFG_EXIT_MIN_RING_FRAMES &&
+                s_island_frames >= CFG_ISLAND_FORCE + CFG_ISLE_PUSH_FADE_FRAMES;
+            track_island_exit_observe(s_isle_exit_armed);
+        }
+
+        if ((CFG_EXIT_HANDOFF_ENABLE && track_island_exit_ready()) ||
+            ((g_lost_cnt >= 10) && !g_exit_active) ||
+            (s_island_frames > CFG_ISLAND_MAX_FRAME) ||
+            (!CFG_EXIT_HANDOFF_ENABLE &&
+             (((s_isle_quiet >= CFG_ISLAND_QUIET) &&
+             (s_island_frames >= CFG_ISLAND_MIN_FRAME)) ||
+               ((g_cross_rows >= 2) && (s_island_frames >= CFG_ISLAND_MIN_FRAME))))) {
+            if (!track_island_exit_ready()) { track_island_exit_update(0); }
             g_island_on = 0;
             g_prefer_side = 0;
             g_island_side = 0;
-            g_island_frames = 0;
+            s_island_frames = 0;
             s_isle_quiet = 0;
             s_island_force = 0;
             s_cd = CFG_ELEM_CD;
@@ -593,7 +698,7 @@ static void elem_update_core(void)
     if ((isle_rows >= CFG_ISLE_MIN_ROWS) && (g_cross_rows < 2) && (s_cd == 0) &&
         (s_isle_cool == 0) &&
         (s_isle_hit >= CFG_ISLE_CONFIRM)) {
-        island_enter(isle_side);
+        island_enter(isle_side, 0);
         return;
     }
 
@@ -610,13 +715,21 @@ static void elem_update_core(void)
      * ------------------------------------------------------------------ */
     if ((CFG_NO_FORK != 0) && (g_cross_rows < 2) && (s_cd == 0) && (g_island_on == 0) &&
         (s_isle_cool == 0) &&
-        (fork_rows >= (int)tune_get(TUNE_ISLE_ROWS)) &&
-        (s_fork_hit >= CFG_FORK_CONFIRM)) {
-        island_enter(fork_side);
+        (fork_rows >= CFG_ISLE_ENTRY_ROWS) && (s_fork_hit >= CFG_FORK_CONFIRM)) {
+        island_enter(fork_side, 0);
         return;
     }
 
     /* ====================== 十字 ====================== */
+    if (s_cd == 0 && s_isle_cool == 0) {
+        int wedge_side = entry_wedge_confirm();
+        if (wedge_side) {
+            island_enter(wedge_side, 1);
+            return;
+        }
+    } else {
+        s_wedge_hits = 0;
+    }
     if (g_cross_rows >= 2) {
         g_elem = 1;
         g_elem_side = 0;
@@ -689,12 +802,6 @@ static void state_update(void)
         ((g_state == 4) && (g_state_frames > CFG_STATE_MAX_ISLAND))) {
         g_state = 0;
         g_state_frames = 0;
-        g_exit_active = 0;
-        g_exit_x = -1;
-        g_exit_hits = 0;
-        s_exit_stable = 0;
-        s_isle_in_ring = 0;
-        s_exit_high = 0;
         g_island_on = 0;
         g_island_side = 0;
         g_prefer_side = 0;
@@ -735,6 +842,26 @@ static void state_update(void)
 
 void elem_update(void)
 {
+    if (!g_island_on) { track_island_exit_update(0); }
     elem_update_core();
     state_update();
+}
+
+/* Pure query: preserve all original element detection/update functions. */
+int elem_corner_boost_allowed(void)
+{
+    return !g_island_on && !g_exit_active && g_elem == 0 && g_state == 0 &&
+           g_prefer_side == 0 && g_cross_rows == 0 && g_isle_rows == 0 &&
+           g_fork_rows == 0 && s_isle_hit == 0 && s_fork_hit == 0 &&
+           s_wedge_hits == 0 && s_isle_cool == 0 && s_cd == 0;
+}
+
+/* Read-only classification of ownership blockers; original element logic is unchanged. */
+int elem_corner_block_reason(void)
+{
+    if(g_island_on || g_exit_active || g_elem != 0 || g_state != 0 ||
+       g_prefer_side != 0 || s_isle_cool > 0 || s_cd > 0)return 1;
+    if(g_cross_rows > 0 || g_isle_rows > 0 || g_fork_rows > 0 ||
+       s_isle_hit > 0 || s_fork_hit > 0 || s_wedge_hits > 0)return 2;
+    return 0;
 }

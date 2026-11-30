@@ -142,8 +142,10 @@
  *   元素字母仍然显示，方便观察判定结果。 */
 #define CFG_CORNER_ENABLE    (0)   /* 2026-11-24: 关闭。折角判定会提前 break 爬线，直道误报时红线消失 */
 
-/* 直角弯额外转向偏置 */
-#define CFG_CORNER_BIAS      (20.0f)  
+/* 直角弯额外转向偏置
+ * 22 时误报会猛打方向，8 影响较小 */
+#define CFG_CORNER_BIAS      (20.0f)   /* 2026-11-24: 8->25，1800RPM 下 8 太弱转不过来 */
+
 
 #define CFG_CORNER_MIN_ROWS  (12)       /* 至少跟到这么多行，才敢把顶部当"折角" */
 #define CFG_CORNER_W_MAX     (110)       /* 折角处横向段不会太长；太长的是路口大块白 */
@@ -190,7 +192,9 @@
 /* 连续段上限。>= 这么长就不是 X 形，交给环岛判据 */
 #define CFG_CROSS_X_MAX_RUN  (15)
 
-#define CFG_CORNER_MIN_Y     (45)       /* 折角行至少离画面顶这么远 */
+
+
+#define CFG_CORNER_MIN_Y     (50)       /* 折角行至少离画面顶这么远 */
 #define CFG_MIN_ROWS_STEER   (10)       /* 路径短于这么多行就不更新误差（保持上一帧） */
 
 /* --------------------------------------------------------------------------
@@ -241,7 +245,7 @@
 #define CFG_ISLAND_MIN_FRAME (2)       /* 进岛后至少这么多帧才允许判退出 */   /* 2026-11-24: 10->90，进岛后必须待1.8秒才允许退出，防反复进出 */
 /* 260 帧 = 5.2s 太久。出岛判据要求 fork_rows<=1，可环里另一条边一直可见，
  * 这个条件基本不成立，只能靠兜底。改成 110 帧（2.2s）。 */
-#define CFG_ISLAND_MAX_FRAME (600)      /* 兜底超时。实测一圈 161 帧，原来 160 太紧会抢在 quiet 之前踢出；240 帧 = 9.6s 留足余量 */
+#define CFG_ISLAND_MAX_FRAME (240)      /* 兜底超时。实测一圈 161 帧，原来 160 太紧会抢在 quiet 之前踢出；240 帧 = 9.6s 留足余量 */
 // Exit candidate thresholds in pixels, rows and frames.
 #define CFG_EXIT_HANDOFF_ENABLE (1)
 #define CFG_EXIT_MIN_RING_FRAMES (12)
@@ -271,7 +275,7 @@
  * 为什么松开：环岛里车贴着一条边走时，prefer_side 会持续把它往内侧拽，
  * 导致 err 常年 80px+。松开后爬线只认"离上一帧最近的那条"，姿态自然。
  * 出岛时外侧直线一旦进入视野，爬线的连续性会自己接上去。 */
-#define CFG_ISLE_BITE_FRAMES   (40)
+#define CFG_ISLE_BITE_FRAMES (25)
 #define CFG_EXIT_TOL           (10)      /* 接管后起点容差（vision_track.c 用） */
 #define CFG_EXIT_STABLE        (3)
 #define CFG_EXIT_GRACE         (12)
@@ -394,7 +398,7 @@
 /* 分叉形态持续这么多行才当环岛入口。
  * 10 行太松：直角弯的另一条腿在画面里也能撑到 20 多行（82 帧实测 23~49），
  * 于是每个弯都会被当成环岛。抬到 18，并要求连续帧确认（CFG_FORK_CONFIRM）。 */
-#define CFG_ISLE_ENTRY_ROWS   (50)   /* 2026-11-24 环岛太早转: 14->22, 分叉入口门槛抬高 */
+#define CFG_ISLE_ENTRY_ROWS   (60)   /* 2026-11-24 环岛太早转: 14->22, 分叉入口门槛抬高 */
 #define CFG_FORK_CONFIRM      (2)     /* 分叉/hit 必须连续这么多帧 */
 
 /* 出岛后的冷却帧数：这段时间内不再接受新的环岛入口。
@@ -460,21 +464,19 @@
  * 8 像素约等于一个线宽，太小会被爬线噪声带偏。 */
 #define CFG_ISLE_SIDE_MIN_PX   (8)
 
-/* CFG_ISLE_ERR_PUSH only applies during the first CFG_ISLE_PUSH_FRAMES
- * frames after island entry.
- *
- * Why a window instead of applying it for the whole ring:
- *   The push exists to counter the pull-back felt the instant the car
- *   cuts into the ring, while the reference point still rides the
- *   straight. Inside the ring the reference already follows the ring
- *   line, so the same push only drags the car toward the inner edge.
- *   That is why raising the value did nothing for the right-hand ring
- *   and hurt normal ring-following instead.
- *
- * 40 frames at ~50 fps is about 0.8 s, enough for the transition. */
-#define CFG_ISLE_PUSH_FRAMES (40)
+#define CFG_ISLE_ERR_PUSH    (35.0f)
 
-#define CFG_ISLE_ERR_PUSH    (12.0f)
+/* Keep the tuned entry push, then reduce the steady ring push. */
+#define CFG_ISLE_RUN_ERR_PUSH     (10.0f)
+#define CFG_ISLE_PUSH_FADE_FRAMES (12)
+
+/* Exit-only alignment correction and measured near-line handoff. */
+#define CFG_EXIT_HEADING_W           (8.0f)
+#define CFG_EXIT_HEADING_MAX         (10.0f)
+#define CFG_EXIT_HANDOFF_SLOPE_MAX   (0.45f)
+#define CFG_EXIT_HANDOFF_CENTER_MAX  (18.0f)
+#define CFG_EXIT_HANDOFF_MIN_ROWS    (12)
+#define CFG_EXIT_HANDOFF_MIN_SPAN    (16)
 
 
 /* 状态机超时（帧，50fps）。超时强制回普通状态，防卡死
@@ -483,7 +485,7 @@
  *   一直不清，车就会永远走"咬边"逻辑。超时是最后一道保险。 */
 #define CFG_STATE_MAX_CORNER (30)
 #define CFG_STATE_MAX_CROSS  (40)
-#define CFG_STATE_MAX_ISLAND (1000)
+#define CFG_STATE_MAX_ISLAND (250)
 
 /* 元素里的速度系数（%）
  *

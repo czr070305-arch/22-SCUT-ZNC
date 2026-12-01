@@ -345,6 +345,7 @@ static int count_sep_run(void)
     int y_lo;
     int run = 0;
     int best = 0;
+    int prev_sep = 0;
 
     if (g_path_top < 0) {
         return 0;
@@ -353,8 +354,18 @@ static int count_sep_run(void)
     if (y_lo < CFG_TRACK_TOP) {
         y_lo = CFG_TRACK_TOP;
     }
+    /* 2026-11-30: 原来只要 s_sep[y] > 0 就算。
+     * 连续直角弯上, 前一弯横臂残影(右) + 后一弯竖线(左)
+     * 同时存在好几行, sep 只有 8~12px, 被误判成环岛。
+     * 环岛入口的两条线间距必须 >= CFG_ISLE_LAST_SEP(16),
+     * 这也是 find_island 一直在用的判据。 */
     for (y = V_H - 3; y >= y_lo; y--) {
-        if (s_sep[y] > 0) {
+        /* 要求间距够大, 且与下一行相比有变化:
+         * 环岛是梭形, 每行间距都在变;
+         * 连续直角的横臂残影间距几乎恒定,
+         * 不变化的不算。 */
+        if ((s_sep[y] >= CFG_ISLE_LAST_SEP) &&
+            (prev_sep > 0) && (v_abs(s_sep[y] - prev_sep) >= 2)) {
             run++;
             if (run > best) {
                 best = run;
@@ -362,6 +373,7 @@ static int count_sep_run(void)
         } else {
             run = 0;
         }
+        prev_sep = s_sep[y];
     }
     return best;
 }
@@ -797,9 +809,14 @@ static void state_update(void)
     }
 
     /* 超时兜底：卡住就强制回普通状态 */
-    if (((g_state == 1) && (g_state_frames > CFG_STATE_MAX_CORNER)) ||
-        ((g_state == 2) && (g_state_frames > CFG_STATE_MAX_CROSS)) ||
-        ((g_state == 4) && (g_state_frames > CFG_STATE_MAX_ISLAND))) {
+    /* 2026-11-30: 直角(g_state==1)超时不再设元素冷却 s_cd。
+     * 出弯后 0.44s 内下一个直角根本进不了。
+     * 环岛/十字的冷却保留。 */
+    if ((g_state == 1) && (g_state_frames > CFG_STATE_MAX_CORNER)) {
+        g_state = 0;
+        g_state_frames = 0;
+    } else if (((g_state == 2) && (g_state_frames > CFG_STATE_MAX_CROSS)) ||
+               ((g_state == 4) && (g_state_frames > CFG_STATE_MAX_ISLAND))) {
         g_state = 0;
         g_state_frames = 0;
         g_island_on = 0;
@@ -850,17 +867,21 @@ void elem_update(void)
 /* Pure query: preserve all original element detection/update functions. */
 int elem_corner_boost_allowed(void)
 {
-    return !g_island_on && !g_exit_active && g_elem == 0 && g_state == 0 &&
+    return !g_island_on && !g_exit_active && g_elem == 0 &&
            g_prefer_side == 0 && g_cross_rows == 0 && g_isle_rows == 0 &&
            g_fork_rows == 0 && s_isle_hit == 0 && s_fork_hit == 0 &&
-           s_wedge_hits == 0 && s_isle_cool == 0 && s_cd == 0;
+           s_wedge_hits == 0 && s_isle_cool == 0;
+           /* 2026-11-30: 去掉 s_cd == 0。
+            * s_cd 是元素冷却(22帧=0.44s)，用来防同一个元素反复触发。
+            * 但它把直角弯也挡住了: 出弯后 0.44s 内一个直角都进不了。
+            * 直角有自己的确认门控反复触发，不需要元素冷却。 */
 }
 
 /* Read-only classification of ownership blockers; original element logic is unchanged. */
 int elem_corner_block_reason(void)
 {
-    if(g_island_on || g_exit_active || g_elem != 0 || g_state != 0 ||
-       g_prefer_side != 0 || s_isle_cool > 0 || s_cd > 0)return 1;
+    if(g_island_on || g_exit_active || g_elem != 0 ||
+       g_prefer_side != 0 || s_isle_cool > 0)return 1;   /* 2026-11-30: 同上, 不再阻直角 */
     if(g_cross_rows > 0 || g_isle_rows > 0 || g_fork_rows > 0 ||
        s_isle_hit > 0 || s_fork_hit > 0 || s_wedge_hits > 0)return 2;
     return 0;

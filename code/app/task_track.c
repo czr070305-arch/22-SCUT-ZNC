@@ -565,6 +565,10 @@ void task_track_run(void)
     }
     /* Never slow or steer for a corner while another element/candidate owns control. */
     ctrl_set_corner_speed((uint8)(elem_corner_boost_allowed() ? g_corner_speed_pct : 100));
+    /* 环岛/出岛全程屏蔽阻尼，保证环岛动作与加 Kd 之前完全一致。
+     * 环岛段阻尼与否无论
+     * 验证: 把 KD_CR 调到 200 奔环岛，若入岛/出岛行为完全不变就说明屏蔽生效。 */
+    ctrl_set_damp_mask((uint8)((g_island_on || g_exit_active) ? 0 : 1));
     ctrl_set_error(track_vision_err(), track_is_valid());
 
     //---- 控制节拍 ----

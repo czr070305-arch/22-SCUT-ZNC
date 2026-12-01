@@ -51,18 +51,20 @@
  */
 
 /* 参数个数。加参数：改这里 + tune.c 的 g_tune_items[] + 下面编号宏 */
-#define TUNE_COUNT              (9)
+#define TUNE_COUNT              (11)
 
 /* ---------- 参数编号（即 tune_get 的下标） ---------- */
 #define TUNE_KP_LO              (0)     /* 直线 P */
 #define TUNE_KP_HI              (1)     /* 弯道 P */
-#define TUNE_LOOKAHEAD          (2)     /* 前瞻行数 */
-#define TUNE_SLOPE_W            (3)     /* 斜率权重 */
-#define TUNE_TURN_MAX           (4)     /* 转向限幅 RPM */
-#define TUNE_CURVE_SLOW         (5)     /* 弯道速度系数 */
-#define TUNE_CRUISE             (6)     /* 巡航 RPM */
-#define TUNE_THRE_BIAS          (7)     /* 二值化阈值偏置 */
-#define TUNE_ERR_LP             (8)     /* err 低通强度 0~95，0=关闭 */
+#define TUNE_KD_CORNER          (2)     /* 大误差帧级微分阻尼 0~200, 0=关闭 */
+#define TUNE_CORNER_BIAS        (3)     /* 折角额外向弯里推的帧差偏置 (px) 0~50 */
+#define TUNE_LOOKAHEAD          (4)     /* 前瞻行数 */
+#define TUNE_SLOPE_W            (5)     /* 斜率权重 */
+#define TUNE_TURN_MAX           (6)     /* 转向限幅 RPM */
+#define TUNE_CURVE_SLOW         (7)     /* 弯道速度系数 */
+#define TUNE_CRUISE             (8)     /* 巡航 RPM */
+#define TUNE_THRE_BIAS          (9)     /* 二值化阈值偏置 */
+#define TUNE_ERR_LP             (10)    /* err 低通强度 0~95，0=关闭 */
 
 /* ---------- 当前生效值（控制层直接读） ---------- */
 extern int32 g_tune[TUNE_COUNT];
@@ -105,5 +107,9 @@ void tune_clear_dirty(void);
 
 const char *tune_name(int idx);      /* 参数名 */
 void        tune_value_str(int idx, char *buf);   /* 当前值字符串 */
+
+/* 参数表的上下限（供 VOFA 在线校验用） */
+int32 tune_item_min(uint8 i);
+int32 tune_item_max(uint8 i);
 
 #endif /* _TUNE_H_ */

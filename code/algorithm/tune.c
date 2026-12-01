@@ -33,13 +33,15 @@ typedef struct
 static const tune_item_t g_tune_items[TUNE_COUNT] =
 {
     /* name      min   max  step  dec   def */
-    { "KP_LN",     5,      200,      5,   1,    110},  /* 直道P：大=回正快但画龙，小=稳但回正慢 */
-    { "KP_CR",    20,    300 ,      5,   1,  260 },  /* 弯道P：大=转得急，小=转不过来 */
+    { "KP_LN",     5,      200,      5,   1,    140},  /* 直道P：大=回正快但画龙，小=稳但回正慢 */
+    { "KP_CR",    20,    500 ,      5,   1,  350 },  /* 弯道P：大=转得急，小=转不过来 */
+    { "KD_CR",     0,  200,    5,   0,   0 },   /* 大误差帧级微分, 0=关 */
+    { "BIAS",      0,   50,    2,   0,  24 },   /* 折角偏置(px): 给 err 额外加的推力, 0=纯视觉 */
     { "LOOK",     10,   80,    2,   0, 36 },   /* 前瞻行数            */
     { "SLOPE",     0,   12,    1,   0, 2 },   /* 斜率权重            */
-    { "TMAX",    200,   2000,    50,   0, 1800 },  /* 差速上限RPM：大=转弯半径更小 */
+    { "TMAX",    200,   3000,    50,   0, 2200 },  /* 差速上限RPM：大=转弯半径更小 */
     { "SLOW",     50,  100,    5,   2, 85 },   /* 弯道系数 0.50~1.00 */
-    { "Speed",   600,   3000,   100,   0, 2000 },  /* 巡航RPM：直道目标轮速 */
+    { "Speed",   600,   5000,   100,   0, 2200 },  /* 巡航RPM：直道目标轮速 */
     { "THRE",    -64,   64,    4,   0, 4 },   /* 阈值 bias           */
     { "ERR_LP",    0,   95,    5,   0, 50 },   /* err 低通 0~95      */
 };
@@ -47,7 +49,7 @@ static const tune_item_t g_tune_items[TUNE_COUNT] =
 /* 存储值 -> 实际值的缩放系数，和 dec 一一对应 */
 static const float g_tune_scale[TUNE_COUNT] =
 {
-    0.1f, 0.1f, 1.0f, 1.0f, 1.0f, 0.01f, 1.0f, 1.0f, 0.01f
+    0.1f, 0.1f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.01f, 1.0f, 1.0f, 0.01f
 };
 
 /* ---------- 屏幕交互状态 ---------- */
@@ -196,6 +198,20 @@ int tune_is_dirty(void)
 void tune_clear_dirty(void)
 {
     s_dirty = 0;
+}
+
+/* ---------- 参数上下限访问（供 VOFA 在线校验用） ---------- */
+
+int32 tune_item_min(uint8 i)
+{
+    if (i >= TUNE_COUNT) { return 0; }
+    return g_tune_items[i].min;
+}
+
+int32 tune_item_max(uint8 i)
+{
+    if (i >= TUNE_COUNT) { return 0; }
+    return g_tune_items[i].max;
 }
 
 /* ---------- 屏幕显示 ---------- */

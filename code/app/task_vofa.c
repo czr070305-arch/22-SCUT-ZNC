@@ -84,7 +84,7 @@ static uint8 vofa_i32_to_str(int32 v, char *buf)
 //拼一帧 FireWater 数据: v0,v1,...,v5\n
 static uint16 vofa_build_frame(void)
 {
-    int32  v[14];
+    int32  v[15];
     uint16 n = 0;
     uint8  i;
 
@@ -110,11 +110,14 @@ static uint16 vofa_build_frame(void)
      * 再决定 CFG_ISLE_MIN_ROWS 和 CFG_ISLE_ENTRY_ROWS 该设多少。 */
     v[12] = g_isle_rows;
     v[13] = g_fork_rows;
+    /* 2026-12-01 调参期：注入标志 0/1，用来区分
+     * "err 是我灌的" 还是 "视觉给的"。稳定后删掉这一通道。 */
+    v[14] = ctrl_err_override_active();
 
-    for(i = 0; i < 14; i ++)
+    for(i = 0; i < 15; i ++)
     {
         n += vofa_i32_to_str(v[i], &vofa_tx[n]);
-        vofa_tx[n ++] = (i < 13) ? ',' : '\n';
+        vofa_tx[n ++] = (i < 14) ? ',' : '\n';
     }
 
     return n;
@@ -642,6 +645,95 @@ static void vofa_handle_cmd(const char *cmd)
             }
             return;
         }
+    }
+
+    /* ---- T=<idx>,<val>  在线改转向参数 g_tune[] ----
+     * 和屏幕按键修改的是同一个数组，只是从串口改。
+     * idx 用 tune.h 的编号: 0=KP_LN 1=KP_CR 2=KD_CR 3=BIAS 4=LOOK
+     *                       5=SLOPE 6=TMAX 7=SLOW 8=Speed 9=THRE 10=ERR_LP
+     * val 是存储值(请看 dec 小数位): BIAS=20 传 20,
+     * KP_CR=37.0 传 370。可用 T?回显全部当前值。 */
+    /* ---- EX 退出 err 注入 ---- */
+    if(vofa_cmd_is(cmd, "EX", 2))
+    {
+        ctrl_set_err_override(0, 0.0f);
+        vofa_ack("CTRL OK EX");
+        return;
+    }
+
+    /* ---- E=<err> 注入固定偏差（调参用，不动真车） ----
+     * err 单位与视觉 err 相同（像素），支持 3 位小数：
+     *   E=30     -> 30.0   （中等直角）
+     *   E=60     -> 60.0   （大直角）
+     *   E=-12.5  -> -12.5  （反向小弯）
+     * 再发 E=0 就是"回正"：上一刻的大 err 直接跳 0，
+     * 一次下发就是完整阶跃，方便看超调和稳定时间。
+     * 前提：先 START 让速度环跑起来；EX 退出注入。 */
+    if(vofa_cmd_is(cmd, "E=", 2))
+    {
+        int32 raw;
+
+        if(!vofa_parse_fixed3(cmd + 2, &raw))
+        {
+            vofa_ack("CTRL ERR E PARSE");
+            return;
+        }
+        /* 先注入再起控制环：E= 是阶跃测试，光有偏差没起转没有意义。
+         * ctrl_start 是请求位，ctrl_tick 下一拍才切 RUN，
+         * 先写 err 再置请求，保证第一拍就是完整阶跃。 */
+        ctrl_set_err_override(1, (float)raw * 0.001f);
+        ctrl_set_cruise(tune_get(TUNE_CRUISE));
+        ctrl_start();
+        vofa_ack("CTRL OK E");
+        return;
+    }
+
+    if(vofa_cmd_is(cmd, "T=", 2) || vofa_cmd_is(cmd, "T?", 2))
+    {
+        uint8 idx;
+
+        if(vofa_cmd_is(cmd, "T?", 2))
+        {
+            char   bb[128];
+            uint16 n = 0;
+            const char *tag = "CTRL T ";
+            uint8  k;
+
+            while(' ' != tag[n]) { bb[n] = tag[n]; n ++; }
+            for(k = 0; k < TUNE_COUNT; k ++)
+            {
+                if(n > 110) { break; }
+                n += vofa_i32_to_str(g_tune[k], &bb[n]);
+                bb[n ++] = (k + 1 < TUNE_COUNT) ? ',' : ' ';
+            }
+            vofa_ack(bb);
+            return;
+        }
+
+        if(!vofa_parse_pair(cmd + 2, &a, &b))
+        {
+            vofa_ack("CTRL ERR T PARSE");
+            return;
+        }
+        if((a < 0) || (a >= TUNE_COUNT))
+        {
+            vofa_ack("CTRL ERR T IDX");
+            return;
+        }
+        idx = (uint8)a;
+        /* 防止写入危险值: Speed/TMAX 过大值会让车失控,
+         * 负值会让电机反转。这里按项目表的
+         * min/max 检查, 有效范围外的直接拒绝。 */
+        {
+            int32 lo = tune_item_min(idx);
+            int32 hi = tune_item_max(idx);
+
+            if(b < lo) b = lo;
+            if(b > hi) b = hi;
+        }
+        g_tune[idx] = b;
+        vofa_ack("CTRL OK T");
+        return;
     }
 
     /* 未知命令回显。

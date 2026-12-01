@@ -103,6 +103,20 @@
  * 中间线性插值。这两个值是"结构参数"，不在屏上调。 */
 #define CTRL_TURN_ERR_LO        (12.0f)
 #define CTRL_TURN_ERR_HI        (60.0f)
+/* ---- 大误差帧级微分阻尼（TRACK 页 KD_CR）----
+ *
+ * 为什么把 Kd 放在这里而不打开 PID_Calc:
+ *   ctrl_tick 250Hz, 视觉 50Hz。直接填 Kd 会让 5 拍里 4 拍微分=0
+ *   1 拍微分=整帧差，变成脉冲。这里按找相邻帧差算，
+ *   再在 5 拍里保持不变。
+ *
+ * 门控用 max(|err|,|d_err|) 而不是只看 |err|:
+ *   回正穿越 12px 区时 |err| 小但 |d_err| 大,
+ *   只看 |err| 会在最需要阻尼的时候把 Kd 关掉。
+ */
+#define CTRL_KD_GATE_LO         (5.0f)   /* 门控下沿 (px), 之下逐渐开 */
+#define CTRL_KD_GATE_HI         (12.0f)  /* 门控上沿 (px), 之上全开 */
+#define CTRL_KD_DERR_MAX        (25.0f)  /* 帧差限幅 (px), 防丢线恢复/切边冲击 */
 
 /* 转向输出上限（RPM）  -->  tune 的 TUNE_TURN_MAX（屏幕 TMAX）
  *
@@ -187,6 +201,23 @@ void ctrl_init(void);
  *   参数 valid: 1=本帧视觉可信, 0=不可信(丢线/置信度低)
  */
 void ctrl_set_error(float err, uint8 valid);
+
+/* 阻尼开关（只影响 TRACK 页 通过 KD_CR 这条通道，
+ * 不影响战位器时的正常循线）
+ *   enable = 1  阻尼生效
+ *   enable = 0  阻尼被屏蔽，行为同 KD_CR=0
+ * 用于环岛/出岛期间屏蔽，保证环岛动作一字不变。 */
+void ctrl_set_damp_mask(uint8 enable);
+
+/* VOFA 调参用的 err 注入。
+ * on=1：此后视觉帧被忽略，控制环拿 err 当输入（有效性恒为 1）；
+ * on=0：退出注入，下一帧视觉结果接管。
+ * 典型用法：START 起转稳速，E=30 看转向，E=0 看回正，
+ *           一路用 T= 调 KP/KD 直到回正快且不超调。 */
+void ctrl_set_err_override(uint8 on, float err);
+
+//当前是否处于 err 注入（1=是）
+uint8 ctrl_err_override_active(void);
 
 /* The vision/control bridge selects this exit-only speed profile. */
 enum {

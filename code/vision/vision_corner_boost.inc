@@ -2,7 +2,7 @@
 #define CFG_CORNER_PHASE_ENABLE (1)
 #endif
 #ifndef CFG_CORNER_PATH_ENABLE
-#define CFG_CORNER_PATH_ENABLE (1)
+#define CFG_CORNER_PATH_ENABLE (0)   /* 2026-11-30: 关闭直角路径状态机, 直角完全交给巡线 PID */
 #endif
 /*
  * 普通循迹的近端急弯增强；仅在 elem_update() 完成后调用。
@@ -14,7 +14,7 @@
 
 /* 独立总开关：置 0 可恢复旧的普通循迹输出；环岛参数不在这里。 */
 #ifndef CFG_CORNER_BOOST_ENABLE
-#define CFG_CORNER_BOOST_ENABLE       (1)
+#define CFG_CORNER_BOOST_ENABLE       (0)   /* 2026-11-30: 关闭直角增强, 回到普通巡线输出 */
 #endif
 #define CFG_BOOST_CORNER_MIN_Y        (55)    /* 只接近端，越大越晚介入 */
 #define CFG_BOOST_CORNER_MIN_SIDE     (16)    /* 横向至少连续测得的列数 */

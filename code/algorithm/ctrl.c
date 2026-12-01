@@ -41,6 +41,23 @@ static float ctrl_exit_scale = 1.0f;
 static volatile uint8 ctrl_corner_pct = 100;
 static float ctrl_corner_scale = 1.0f;
 
+/* ---- 大误差帧级微分阻尼（TRACK 页 KD_CR）----
+ * s_ctrl_derr   在 ctrl_set_error() 里按视觉帧差算。
+ * s_damp_enable 环岛/出岛时置 0，屏蔽阻尼。 */
+static volatile float s_ctrl_derr = 0.0f;
+static volatile uint8 s_have_last_err = 0;
+static volatile uint8 s_damp_enable = 1;
+
+/* VOFA err 注入（调参用，不需要真车跑）
+ * E=<err> 开启后 ctrl_set_error() 忽略视觉输入、有效性强制为 1，
+ * ctrl_err 就是这里的值。E=0 相当于一次阶跃：err 从旧值直接跳 0，
+ * s_ctrl_derr 照常算出跳变差，Kd 阻尼也能一起观察。
+ * 注意：注入时不会走视觉的 ERR_LP 低通，是纯阶跃。
+ * d_err 由 ctrl_set_err_override() 自己算：注入期间 ctrl_set_error
+ * 短路不更新 ctrl_err，走视觉那条路差分永远是 0。 */
+static volatile float s_err_override = 0.0f;
+static volatile uint8 s_err_override_on = 0;
+
 //运行状态
 static volatile ctrl_state_enum ctrl_state = CTRL_STATE_IDLE;
 
@@ -95,8 +112,31 @@ void ctrl_set_exit_phase(uint8 phase)
     ctrl_exit_phase = phase;
 }
 
+/* 阻尼开关：环岛/出岛期间置 0，让 Kd 这条通道完全不起作用。
+ * 这样环岛动作就和加 Kd 之前一字不变。 */
+void ctrl_set_damp_mask(uint8 enable)
+{
+    s_damp_enable = (enable != 0) ? 1 : 0;
+}
+
 void ctrl_set_error(float err, uint8 valid)
 {
+    /* 注入时视觉帧直接丢掉。但要把 ctrl_err_valid 拉成 1：
+     * 车可能根本没上赛道（桌面测参数），视觉一帧都进不来，
+     * valid 若一直是 0，ctrl_tick 会卡在丢线 HOLD 分支，
+     * 注入值永远走不到 PID。valid 拉 1 后走的是正常控制循环。 */
+    if(s_err_override_on != 0)
+    {
+        /* 只在从 0 变 1 那一刻写，避免每帧抢中断里的状态。 */
+        if(ctrl_err_valid == 0)
+        {
+            uint32 primask = interrupt_global_disable();
+            ctrl_err_valid = 1;
+            interrupt_global_enable(primask);
+        }
+        return;
+    }
+
     /* NaN / Inf 兜底. 视觉侧已经清洗过, 这里再挡一次:
      * NaN 与任何数比较都为 false, 会绕过 ctrl_tick 里所有限幅,
      * 直接传进 PID_Calc -> chassis_set_target -> 电机乱转.
@@ -116,13 +156,65 @@ void ctrl_set_error(float err, uint8 valid)
      * 关中断只有几条指令, 50Hz 调用下代价可忽略。 */
     {
         uint32 primask = interrupt_global_disable();
+        /* 帧差必须在赋新 ctrl_err 之前算:
+         * 此刻 ctrl_err 还是上一视觉的值，相减正好是 20ms 帧差。
+         * 丢线 / 首帧不连续时置 0，避免跨断挡算出虚假帧差。 */
+        if (valid && s_have_last_err) {
+            float d = err - ctrl_err;
+            if (d >  CTRL_KD_DERR_MAX) d =  CTRL_KD_DERR_MAX;
+            if (d < -CTRL_KD_DERR_MAX) d = -CTRL_KD_DERR_MAX;
+            s_ctrl_derr = d;
+        } else {
+            s_ctrl_derr = 0.0f;
+        }
+        s_have_last_err = valid;
+
         ctrl_err       = err;
         ctrl_err_valid = valid;
         interrupt_global_enable(primask);
     }
 }
 
-//在线改巡航速度
+/* VOFA err 注入开关。on=1 开启（err 取传入值），on=0 退出注入，
+ * 下一帧视觉结果接管。开的时候顺便把 err 写进去，
+ * 免得下发 E=xx 之后还要等一次视觉周期。 */
+void ctrl_set_err_override(uint8 on, float err)
+{
+    if(!(err == err)) err = 0.0f;
+    if(err >  2000.0f) err =  2000.0f;
+    if(err < -2000.0f) err = -2000.0f;
+    if(on)
+    {
+        uint32 primask = interrupt_global_disable();
+        float  prev;
+        float  dd;
+
+        /* 帧差在这里算：上一个是注入值，不是视觉值。
+         * ctrl_set_error 注入期间短路，ctrl_err 不更新，
+         * 走那条路算出来的永远是 0，Kd 脉冲会错一帧。
+         * 首次开启时 prev 归零，第一次 E= 当成从 0 起的阶跃。 */
+        prev = (s_err_override_on != 0) ? s_err_override : 0.0f;
+        dd   = err - prev;
+
+        if(dd >  CTRL_KD_DERR_MAX) dd =  CTRL_KD_DERR_MAX;
+        if(dd < -CTRL_KD_DERR_MAX) dd = -CTRL_KD_DERR_MAX;
+
+        s_err_override    = err;
+        s_ctrl_derr       = dd;
+        s_err_override_on = 1;
+        interrupt_global_enable(primask);
+    }
+    else
+    {
+        s_err_override_on = 0;
+    }
+}
+
+uint8 ctrl_err_override_active(void)
+{
+    return s_err_override_on;
+}
+
 void ctrl_set_corner_speed(uint8 percent)
 {
     if(percent < 65)percent = 65;
@@ -391,15 +483,56 @@ void ctrl_tick(void)
             ctrl_ramp_ms += CTRL_PERIOD_MS;
         }
 
+        /* 注入时用 s_err_override 作为 err 源：分段增益和 PID 反馈都用它。
+         * 否则视觉帧被拒后 ctrl_err 停在旧值，KP 会一直卡在错误档位。 */
+        float fb  = s_err_override_on ? s_err_override : ctrl_err;
+        float dfb = s_ctrl_derr;
+
+        if(s_err_override_on)
+        {
+            /* 注入的 d_err 只在命令到达那一帧有意义，用过就清。
+             * 不清的话 Kd 项成了常值偏置，阶跃响应会被测歪。 */
+            s_ctrl_derr = 0.0f;
+        }
+
         /* 分段增益: 每帧按当前 err 重新设 KP.
-         * 直道 err 小 -> KP=2.5 不放大噪声; 弯道 err 大 -> KP 最高 7.0. */
-        PID_SetTuning(&ctrl_turn_pid, ctrl_turn_kp(ctrl_err),
+         * 直道 err 小 -> KP 小不放大噪声; 弯道 err 大 -> KP 大保转向. */
+        PID_SetTuning(&ctrl_turn_pid, ctrl_turn_kp(fb),
                       0.0f, 0.0f);
 
         //标准写法: target=0, feedback=err. 内部 e = -err.
         //err > 0 -> e < 0 -> turn < 0 -> left 慢 -> 右转
-        ctrl_turn_pid.out_max = tune_get(TUNE_TURN_MAX);
-        turn = PID_Calc(&ctrl_turn_pid, 0.0f, ctrl_err);
+        /* out_max 至少等于巡航速度: 保证任何速度上内轮都能到 0。
+         * TMAX < Speed 时，内轮最低只能到 Speed-TMAX，转弯半径变大。 */
+        {
+            float om = tune_get(TUNE_TURN_MAX);
+            if (om < ctrl_cruise) { om = ctrl_cruise; }
+            ctrl_turn_pid.out_max = om;
+        }
+        turn = PID_Calc(&ctrl_turn_pid, 0.0f, fb);
+
+        /* ---- 大误差帧级微分阻尼 ----
+         * 符号：位置项是 -Kp*err（PID_Calc 内部 e=-err），
+         *       所以微分项必须同号取反，否则阻尼变成助力。
+         *       验证: 左转回正 err 90->70, d_err=-20
+         *             位置项 -Kp*70 方向仍为左，微分项 -Kd*(-20)=+ 减弱左转
+         *
+         * 门控按 max(|err|,|d_err|)：回正穿越 12px 区时 |err| 小
+         * 但 |d_err| 大，只看 |err| 会在最需要阻尼的时候把 Kd 关掉。 */
+        if (s_damp_enable) {
+            float a_err = fabsf(fb);
+            float b_err = fabsf(dfb);
+            float g_err = (a_err > b_err) ? a_err : b_err;
+            float w = 0.0f;
+            if (g_err >= CTRL_KD_GATE_HI) {
+                w = 1.0f;
+            } else if (g_err > CTRL_KD_GATE_LO) {
+                w = (g_err - CTRL_KD_GATE_LO) / (CTRL_KD_GATE_HI - CTRL_KD_GATE_LO);
+            }
+            if (w > 0.0f) {
+                turn -= tune_get(TUNE_KD_CORNER) * w * dfb;
+            }
+        }
     }
 
     /* PID 输出兜底: KP/KI/KD 万一被 VOFA 设成异常值, 或者 err 里
@@ -418,9 +551,16 @@ void ctrl_tick(void)
     {
         turn_lim = 0.0f;
     }
-    if(turn_lim > tune_get(TUNE_TURN_MAX))
+    /* 内轮保底 0: turn_lim 至少等于 base，不受 TMAX 限制。
+     * 否则 Speed > TMAX 时内轮最低只能到 Speed-TMAX。
+     * TMAX 只作为 PID 饱底，不再截断球向压力。 */
     {
-        turn_lim = tune_get(TUNE_TURN_MAX);
+        float tl = tune_get(TUNE_TURN_MAX);
+        if (tl < base) { tl = base; }
+        if(turn_lim > tl)
+        {
+            turn_lim = tl;
+        }
     }
     if(turn >  turn_lim) turn =  turn_lim;
     if(turn < -turn_lim) turn = -turn_lim;
@@ -456,6 +596,8 @@ void ctrl_get_output(float *left_rpm, float *right_rpm, float *turn)
 
 float ctrl_get_error(void)
 {
+    /* 注入时视觉不动，取值也走注入，遥测通道才对得上。 */
+    if(s_err_override_on) return s_err_override;
     return ctrl_err;
 }
 

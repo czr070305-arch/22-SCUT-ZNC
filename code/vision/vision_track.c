@@ -966,11 +966,15 @@ int track_build(int prefer_side)
             }
         }
         if (s_corner_cfm_cnt < CFG_CORNER_CONFIRM_TRACK) {
+            /* 2026-11-30 修复: 这里原来会把 cfm_dir/cfm_cnt 一起清零,
+             * 导致计数永远停在 1, 折角永远无法确认。
+             * 现在只清本帧输出, 计数正常累加。 */
             g_corner_dir   = 0;
             g_corner_far_x = 0;
-            s_corner_hold  = 0;      /* 关键：连记忆一起清 */
-            s_corner_cfm_dir = 0;
-            s_corner_cfm_cnt = 0;
+            /* 2026-11-30: 不再清 s_corner_hold。
+             * 中间清的话, 折角记忆用来兜这个间隙,
+             * 8 帧内只要有 3 次同向检测就能确认,
+             * 不再要求连续 3 帧。 */
         }
     } else {
         s_corner_cfm_dir = 0;
@@ -1183,7 +1187,8 @@ void track_steer(void)
      * 不再受"路径够不够长"的限制——否则前瞻会落在还没拐的那段竖直线上，
      * 算出来的偏差只有几点，车照样冲过去。 */
 #if (CFG_CORNER_ENABLE)
-    if (g_corner_dir != 0) {
+    /* 环岛 / 出岛时折角前瞻不覆盖，保证环岛行为与改前一致。 */
+    if ((g_corner_dir != 0) && !g_island_on && !g_exit_active) {
         look_x = g_corner_far_x;
         look_y = g_path_top;
     }
@@ -1265,7 +1270,7 @@ void track_steer(void)
     /* 折角时额外往弯里推一点，补偿"单点前瞻"看不出 90° 以上的折 */
 #if (CFG_CORNER_ENABLE)
     if (g_corner_dir != 0) {
-        err += (float)g_corner_dir * CFG_CORNER_BIAS;
+        err += (float)g_corner_dir * tune_get(TUNE_CORNER_BIAS);   /* TRACK 页 BIAS */
     }
 #endif
 

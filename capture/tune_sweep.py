@@ -17,6 +17,7 @@
 """
 import argparse
 import itertools
+import os
 import sys
 import time
 
@@ -25,6 +26,11 @@ try:
 except ImportError:
     print('需要 pyserial:  py -3 -m pip install pyserial')
     sys.exit(1)
+
+# 遥测通道名，和 task_vofa.c 的 vofa_build_frame 顺序一致
+COLS = ['tgtL', 'tgtR', 'actL', 'actR', 'outL', 'outR',
+        'err', 'turn', 'spd', 'state', 'cdir', 'cruise',
+        'isle', 'fork', 'mode', 'serr']
 
 NCH = 16
 IDX_ERR = 6
@@ -38,13 +44,23 @@ T_KP_LN, T_KP_CR, T_KD, T_TMAX, T_SPEED = 0, 1, 2, 6, 8
 STEP_SMALL = 10.0
 STEP_BIG = 70.0
 
-# 基线参数：与 code/algorithm/tune.c 出厂表对齐（2026-12-01 Speed 改 2800）
+# 基线参数：与实车当前设置对齐（2026-12-01 提速到 3500）
 # 存储值 = 实际值 / g_tune_scale，KP 类 scale=0.1
+# 注意 Speed=3500 需要 ctrl.h 的 CTRL_CRUISE_MAX 已放宽到 4000，
+# 否则 ctrl_set_cruise() 会静默钳到 3000，扫出来的数据全是 3000 的
 TMAX_BASE = 3200
-SPEED_BASE = 2800
+SPEED_BASE = 3500
 KP_LN_BASE = 300     # 存储值 300 = 显示/实际 30.0
-KP_CR_BASE = 250     # 存储值 250 = 显示/实际 25.0
+KP_CR_BASE = 350     # 存储值 350 = 显示/实际 35.0（9档扫参结果）
 KD_BASE = 40         # 存储值 40  = 实际 40
+
+# 外轮可达上限：用户 MOTOR TEST 实测 5000 RPM @ 60% 占空比，
+# 外推满量程约 8300。电机不是瓶颈，前面按 4300 算的"外轮损失"全部作废。
+# 保留这个常量只为 outer_note() 的提示，正常应始终为 0 损失。
+OUTER_WHEEL_CAP = 8300.0
+
+# RPM -> duty 实测换算（直线段 act/out 中位 1.126）
+RPM_PER_DUTY = 1.126
 
 
 def parse(line):
@@ -58,12 +74,21 @@ def parse(line):
 
 
 class Link:
-    def __init__(self, port, baud):
+    def __init__(self, port, baud, outdir=''):
         self.ser = serial.Serial(port, baud, timeout=0.03)
         time.sleep(0.15)
         self.ser.reset_input_buffer()
         self.buf = b''
         self.frames = []      # (t, v[16])
+        # 原始帧落盘：指标算错了可以拿 CSV 事后验算，不用重跑
+        self.outdir = outdir
+        self.fh = None
+        if outdir:
+            if not os.path.isdir(outdir):
+                os.makedirs(outdir)
+            self.fh = open(os.path.join(outdir, 'sweep_raw.csv'),
+                           'w', encoding='utf-8', buffering=1)
+            self.fh.write('tag,t,' + ','.join(COLS) + '\n')
 
     def drain(self):
         """把缓冲区里的遥测全部读掉，丢弃。"""
@@ -95,12 +120,14 @@ class Link:
                 return ln.strip()
         return ''
 
-    def capture(self, cmd, seconds, stop_hold=0.30, stop_tol=2.0, min_sec=0.60):
+    def capture(self, cmd, seconds, stop_hold=0.30, stop_tol=2.0, min_sec=0.60,
+                tag=''):
         """发命令 + 采集。err 稳住就提前停，并刹车。
 
         stop_hold: err 连续落在这个宽度内多久算稳定（秒）
         stop_tol : 稳定的判定宽度 px
         min_sec  : 至少采这么久，避免起步就被误判成稳定
+        tag      : 写进原始 CSV 的标签（哪组参数、哪种阶跃）
         """
         self.drain()
         self.ser.write((cmd + '\n').encode('ascii'))
@@ -124,7 +151,12 @@ class Link:
                     v = parse(raw.decode('ascii', 'replace'))
                     if v is None:
                         continue
-                    series.append((time.monotonic() - t0, v[IDX_ERR] / 10.0))
+                    tstamp = time.monotonic() - t0
+                    series.append((tstamp, v[IDX_ERR] / 10.0))
+                    if self.fh is not None:
+                        self.fh.write('%s,%.4f,%s\n'
+                                      % (tag, tstamp,
+                                         ','.join(str(x) for x in v)))
             # ---- 稳定检测：窗口内全部在 ±stop_tol ----
             if now >= min_sec and len(series) >= 5:
                 win = [e for (tt, e) in series if tt > now - stop_hold]
@@ -135,8 +167,10 @@ class Link:
                         break
                 else:
                     hold_since = None
-        # 稳住就刹车，别让轮子空转
-        self.ser.write(b'STOP' + b'\\n')
+        # 稳住就刹车，别让轮子空转。
+        # 必须发真正的换行符：以前写成 b'STOP' + b'\\n'（字面反斜杠），
+        # 固件只能等 12ms 帧超时才认出来，白等一截还容易丢。
+        self.ser.write(b'STOP\n')
         self.ser.flush()
         time.sleep(0.12)
         try:
@@ -146,6 +180,12 @@ class Link:
         return series
 
     def close(self):
+        if self.fh is not None:
+            try:
+                self.fh.close()
+            except Exception:
+                pass
+            self.fh = None
         try:
             self.ser.close()
         except Exception:
@@ -198,6 +238,34 @@ def metrics(series, tol=2.0, e0=None):
     )
 
 
+def average_metrics(ms):
+    """多轮重复取平均。单轮噪音在 38ms（遥测一帧）量级，
+    3 轮平均能把噪声压到 ~22ms，才看得出档位之间的真实差别。"""
+    ms = [m for m in ms if m]
+    if not ms:
+        return None
+    n = float(len(ms))
+    return dict(
+        e0=sum(m['e0'] for m in ms) / n,
+        peak=sum(m['peak'] for m in ms) / n,
+        over_px=sum(m['over_px'] for m in ms) / n,
+        over_pct=sum(m['over_pct'] for m in ms) / n,
+        settle=sum(m['settle'] for m in ms) / n,
+        final=sum(m['final'] for m in ms) / n,
+        # 附带离散度，用来看数据稳不稳
+        settle_sd=_sd([m['settle'] for m in ms]),
+        over_sd=_sd([m['over_pct'] for m in ms]),
+        reps=len(ms),
+    )
+
+
+def _sd(v):
+    if len(v) < 2:
+        return 0.0
+    m = sum(v) / len(v)
+    return (sum((x - m) ** 2 for x in v) / (len(v) - 1)) ** 0.5
+
+
 def score(m, is_corner):
     if m is None:
         return -1e9
@@ -208,6 +276,56 @@ def score(m, is_corner):
     if is_corner and m['peak'] > 100 and abs(m['final']) > 20:
         s -= 500.0                     # 冲限幅没回来 = 根本没转过去
     return s
+
+
+# ============================================================================
+# 外轮饱和核算（固件虚拟小车不模拟，但真车会撞）
+# ============================================================================
+TURN_ERR_LO = 12.0
+TURN_ERR_HI = 60.0
+
+
+def turn_kp(err, kp_ln, kp_cr):
+    a = abs(err)
+    if a <= TURN_ERR_LO:
+        return kp_ln
+    if a >= TURN_ERR_HI:
+        return kp_cr
+    return kp_ln + (kp_cr - kp_ln) * (a - TURN_ERR_LO) / (TURN_ERR_HI - TURN_ERR_LO)
+
+
+def outer_loss(err, kp_ln, kp_cr, speed, tmax, cap=OUTER_WHEEL_CAP):
+    """算 err 这一档时，外轮撞顶让实际 turn 损失多少。
+
+    复刻 ctrl.c：内轮保底 base=max(Speed,|turn|)，所以外轮目标 = base+|turn|
+    = 2|turn|（当 |turn|>Speed）。撞 cap 后差速被砍。
+    返回 (理想turn, 实际turn, 损失百分比)。
+    """
+    want = turn_kp(err, kp_ln, kp_cr) * err
+    if want > tmax:
+        want = tmax
+    if want < -tmax:
+        want = -tmax
+    base = speed if abs(want) < speed else abs(want)
+    inner = base - abs(want)
+    outer = base + abs(want)
+    if outer <= cap:
+        return abs(want), abs(want), 0.0
+    real = (cap - inner) / 2.0
+    if real < 0.0:
+        real = 0.0
+    if abs(want) < 1e-6:
+        return 0.0, 0.0, 0.0
+    return abs(want), real, 100.0 * (abs(want) - real) / abs(want)
+
+
+def outer_note(kp_ln, kp_cr, speed, tmax):
+    """对一组参数，报 err=70/92 两档的外轮损失。"""
+    parts = []
+    for e in (70.0, 92.0):
+        w, r, loss = outer_loss(e, kp_ln, kp_cr, speed, tmax)
+        parts.append('e%02.0f:%3.0f%s' % (e, r, ('(-%.0f%%)' % loss) if loss > 1 else ''))
+    return '  '.join(parts)
 
 
 def show(m):
@@ -225,8 +343,16 @@ def main():
                     choices=['coarse', 'lowcr', 'hikp', 'kp', 'kd', 'fine', 'ln', 'cr', 'sub', 'final'],
                     help='粗网格 / 只扫 KP / 只扫 KD / 细网格')
     ap.add_argument('--secs', type=float, default=1.6, help='每次采集时长')
+    ap.add_argument('--reps', type=int, default=1,
+                    help='每组重复几次取平均（默认 1）。遥测 26Hz 一帧=38ms，'
+                         '3 次平均才能把噪声压到看得清档位差别的程度')
+    ap.add_argument('--step-small', type=float, default=STEP_SMALL,
+                    help='直线阶跃幅值 px（默认 %g）。降到 4~5 才能测出 KP_LN '
+                         '之间的差别，10 已经全部触底稳在 0.000s' % STEP_SMALL)
     ap.add_argument('--yes', action='store_true', help='跳过 5 秒倒计时')
     ap.add_argument('--verbose', action='store_true', help='打印直线原始曲线前 14 帧')
+    ap.add_argument('-o', '--outdir', default='capture/logs',
+                    help='原始遥测 CSV 输出目录；给空串则不落盘')
     a = ap.parse_args()
 
     print('=' * 66)
@@ -240,11 +366,13 @@ def main():
         print(' ' * 12)
 
     try:
-        lk = Link(a.port, a.baud)
+        lk = Link(a.port, a.baud, a.outdir)
     except Exception as e:
         print('打不开串口: %s' % e)
         print('  关掉 VOFA+ / telemetry.py，等 1 秒再试')
         return 1
+    if a.outdir:
+        print('  原始遥测 -> %s' % os.path.join(a.outdir, 'sweep_raw.csv'))
 
     try:
         print('固件回显 T?: %s' % lk.send_cmd('T?'))
@@ -278,9 +406,12 @@ def main():
             kp_crs = [KP_CR_BASE]
             kds = [KD_BASE]
         elif a.stage == 'cr':
-            # 只扫 KP_CR，固定当前 KP_LN=30.0 / KD=40
+            # 只扫 KP_CR，固定 KP_LN=30.0 / KD=40。
+            # Step=5（存储值），卡在 25~50 之间。
+            # 电机实测 5000RPM@60%，外轮不饱和，所以这里是纯粹找
+            # "响应快但不振荡"的拐点，不再受饱和干扰。
             kp_lns = [KP_LN_BASE]
-            kp_crs = [150, 200, 250, 300, 350, 450]
+            kp_crs = [250, 275, 300, 325, 350, 375, 400, 450, 500]
             kds = [KD_BASE]
         elif a.stage == 'hikp':
             kp_lns = [150, 200, 250, 300]
@@ -302,14 +433,17 @@ def main():
             kds = [0, 20, 40]
 
         combos = list(itertools.product(kp_lns, kp_crs, kds))
+        reps = a.reps if a.reps > 0 else 1
         print()
-        print('共 %d 组，预计 %d 秒'
-              % (len(combos), int(len(combos) * (a.secs * 2 + 1.2))))
+        print('共 %d 组 × %d 次重复，预计 %d 秒'
+              % (len(combos), reps,
+                 int(len(combos) * reps * (a.secs * 2 + 1.2))))
         print()
 
         results = []
-        hdr = '  %-3s %7s %7s %5s | %-30s | %-30s | %8s' % (
-            '#', 'KP_LN', 'KP_CR', 'KD', '直线 S=10', '直角 S=70', '总分')
+        hdr = ('  %-3s %7s %7s %5s | %-30s | %-30s | %8s | %s' % (
+            '#', 'KP_LN', 'KP_CR', 'KD', '直线 S=10', '直角 S=70',
+            '总分', '外轮'))
         print(hdr)
         print('  ' + '-' * (len(hdr) - 2))
 
@@ -318,18 +452,42 @@ def main():
             lk.send_cmd('T=%d,%d' % (T_KP_CR, kc))
             lk.send_cmd('T=%d,%d' % (T_KD, kd))
 
-            raw_s = lk.capture('S=%g' % STEP_SMALL, a.secs)
-            ms = metrics(raw_s, e0=STEP_SMALL)
-            mc = metrics(lk.capture('S=%g' % STEP_BIG, a.secs), e0=STEP_BIG)
+            mss, mcs = [], []
+            raw_s = []
+            for rep in range(reps):
+                tag = 'n%02d_r%d_kl%d_kc%d_kd%d' % (i, rep, kl, kc, kd)
+                rs = lk.capture('S=%g' % a.step_small, a.secs,
+                                tag=tag + '_sm')
+                if rep == 0:
+                    raw_s = rs
+                mss.append(metrics(rs, e0=a.step_small))
+                mcs.append(metrics(lk.capture('S=%g' % STEP_BIG, a.secs,
+                                              tag=tag + '_big'),
+                                   e0=STEP_BIG))
 
+            ms = average_metrics(mss)
+            mc = average_metrics(mcs)
             sc = 0.5 * score(ms, False) + 0.5 * score(mc, True)
+            note = outer_note(kl / 10.0, kc / 10.0, SPEED_BASE, TMAX_BASE)
             results.append(dict(kl=kl, kc=kc, kd=kd,
-                                ms=ms, mc=mc, sc=sc))
+                                ms=ms, mc=mc, sc=sc, note=note))
 
-            print('  %-3d %7g %7g %5g | %-30s | %-30s | %8.1f'
-                  % (i, kl / 10.0, kc / 10.0, kd, show(ms), show(mc), sc))
-            if a.verbose:
-                print('       直线原始: ' + ' '.join('%.1f' % e for _,e in raw_s[:14]))
+            extra = ''
+            if reps > 1 and mc:
+                # 重复之间的离散度：比标准差还小就说明差别是噪声
+                extra = '  ±%.3fs/±%.1f%%' % (mc['settle_sd'], mc['over_sd'])
+            print('  %-3d %7g %7g %5g | %-30s | %-30s | %8.1f | %s%s'
+                  % (i, kl / 10.0, kc / 10.0, kd, show(ms), show(mc),
+                     sc, note, extra))
+            if a.verbose and raw_s:
+                print('       直线原始: ' + ' '.join('%.1f' % e for _, e in raw_s[:14]))
+
+        print()
+        print('  [外轮] 列 = Speed=%d 下 err=70/92 时实际拿到的 turn，'
+              '括号是外轮撞 %.0f RPM 被砍掉的比例'
+              % (SPEED_BASE, OUTER_WHEEL_CAP))
+        print('  固件虚拟小车不模拟这个封顶，所以"直角 S=70"列的数字偏乐观；')
+        print('  挑参数时以外轮损失小的为准，仿真指标只用来排除振荡。')
 
         print()
         print('=' * 66)

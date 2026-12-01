@@ -8,8 +8,8 @@
 #define ROW_L_ACT       (1)
 #define ROW_R_TGT       (2)
 #define ROW_R_ACT       (3)
-#define ROW_L_CNT       (4)
-#define ROW_R_CNT       (5)
+#define ROW_L_DUTY      (4)
+#define ROW_R_DUTY      (5)
 
 //两种模式
 #define MODE_CLOSED     (0)         //闭环: 按键调 RPM
@@ -91,19 +91,40 @@ static void motor_draw_act(uint8 row, uint8 side)
                      (side == ENC_LEFT) ? " L ACT" : " R ACT", buf, 0);
 }
 
-//画累计计数那一行
+//占空比的行(原来显示累计计数, 换成占空比更好判断还有多少余量)
 //
-//计数必须按有符号显示:
-//  hw_encoder_get_total 返回 int32, 编码器方向标反时会是负数.
-//  原来强转成 uint32, -689389 会显示成 4294277907,
-//  看起来像"计数暴涨", 实际上只是反向, 很容易误导排查.
-static void motor_draw_cnt(uint8 row, uint8 side)
+//显示的是"相对 MOTOR_DUTY_MAX 的百分比", 100% = 已经撞到软件上限.
+//  100% 对应 pwm_set_duty 的 5000/10000 = 50% 物理占空比,
+//  MOTOR_DUTY_MAX 和 PWM 分母是两个数, 前者是软件限幅.
+//  看到 100% 就说明该轮已经出满力, 想更快只能改 MOTOR_DUTY_MAX.
+//负号 = 反转, 百分比取绝对值.
+static void motor_draw_duty(uint8 row, uint8 side)
 {
-    char buf[16];
+    char  buf[16];
+    uint8 n = 0;
+    int32 out;
+    int32 x10;
 
-    motor_fmt(hw_encoder_get_total(side), buf, 0);
+    out = (int32)chassis_get_output(side);
+
+    /* 换算成 0.1% 单位: out=5000 -> 1000 (即 "100.0%") */
+    x10 = (out * 1000) / MOTOR_DUTY_MAX;
+
+    if(x10 < 0)
+    {
+        buf[n ++] = '-';
+        x10 = -x10;
+    }
+
+    n += ui_num_to_str((uint32)(x10 / 10), &buf[n]);
+    buf[n ++] = '.';
+    buf[n ++] = (char)('0' + (x10 % 10));
+    buf[n ++] = '%';
+    buf[n] = '\0';
+
     ui_draw_row_text(MOTOR_ROW_Y0 + row * MOTOR_ROW_STEP,
-                     (side == ENC_LEFT) ? " L CNT" : " R CNT", buf, 0);
+                     (side == ENC_LEFT) ? " L DUTY" : " R DUTY",
+                     buf, 0);
 }
 
 //刷全部七行数值
@@ -113,8 +134,8 @@ static void motor_draw_values(void)
     motor_draw_act(ROW_L_ACT, ENC_LEFT);
     motor_draw_set(ROW_R_TGT);
     motor_draw_act(ROW_R_ACT, ENC_RIGHT);
-    motor_draw_cnt(ROW_L_CNT, ENC_LEFT);
-    motor_draw_cnt(ROW_R_CNT, ENC_RIGHT);
+    motor_draw_duty(ROW_L_DUTY, ENC_LEFT);
+    motor_draw_duty(ROW_R_DUTY, ENC_RIGHT);
 }
 
 //按当前运行状态画标题

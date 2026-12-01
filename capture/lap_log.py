@@ -151,11 +151,27 @@ def report(rows):
     print('  帧数 %d   时长 %.2fs   帧率 %.0f Hz'
           % (n, dur, n / max(dur, 1e-6)))
 
+    # ---- 运行/停车统计 ----
+    # 停车时 tgt=0 但视觉还在跑，手拿车转向也会触发 cdir，
+    # 混进直角统计会凭空多出"turn 太小没转"的假故障。
+    def _moving(r):
+        return max(r[1 + IX['tgtL']], r[1 + IX['tgtR']]) > 1000
+
+    nmov = sum(1 for r in rows if _moving(r))
+    print()
+    print('  [运行时间]')
+    print('    在跑 %d 帧 (%.1f%%)   停车/待机 %d 帧 (%.1f%%)'
+          % (nmov, 100.0 * nmov / max(n, 1),
+             n - nmov, 100.0 * (n - nmov) / max(n, 1)))
+    if nmov < n * 0.3:
+        print('    [!] 大部分时间车没在跑，下面的统计样本偏少')
+
     # ---- 直角判据 ----
-    cdir = [(r[1 + IX['cdir']], r[0]) for r in rows]
+    # 停车帧的 cdir 一律抹成 0：既不统计，也顺便把连续的 run 切断
+    cdir = [((r[1 + IX['cdir']] if _moving(r) else 0), r[0]) for r in rows]
     segs = [s for s in runs_of(cdir) if s[0] != 0]
     print()
-    print('  [直角判据 cdir]')
+    print('  [直角判据 cdir]（只统计车在跑时的触发）')
     if not segs:
         print('    全程没触发 —— 这一圈没跑直角，或者直角全部漏检')
     else:
@@ -172,16 +188,17 @@ def report(rows):
         if short:
             print('    [!] %d 次持续时间 <60ms（3 帧以内），可能是误报'
                   % len(short))
-        spd_now = [r[1 + IX['spd']] for r in rows]
+        spd_now = [r[1 + IX['spd']] for r in rows if _moving(r)]
         print('    减速触发帧占比 %.0f%%'
-              % (100.0 * sum(1 for s in spd_now if s < 100) / max(n, 1)))
+              % (100.0 * sum(1 for s in spd_now if s < 100) / max(len(spd_now), 1)))
 
         # ---- 逐次诊断：这次直角到底转没转 ----
         print()
         print('  [逐次直角] 每次触发时 err 峰值、转向量、是否真的转了')
-        print('    %-4s %-8s %-4s %7s %7s %8s %7s %s'
-              % ('#', '时间', '方向', 'err峰', 'turn峰', '左轮', '右轮', '判定'))
-        print('    ' + '-' * 64)
+        print('    %-4s %-8s %-4s %7s %7s %7s %7s %s'
+              % ('#', '时间', '方向', 'err峰', 'turn峰', '外轮峰', '左轮', '判定'))
+        print('    ' + '-' * 68)
+        n_fail = 0
         for k, (v, st, du, cnt) in enumerate(segs, 1):
             win = [r for r in rows if st <= r[0] <= st + du]
             if not win:
@@ -190,25 +207,38 @@ def report(rows):
             ts = [r[1 + IX['turn']] for r in win]
             ls = [r[1 + IX['tgtL']] for r in win]
             rs = [r[1 + IX['tgtR']] for r in win]
-            # 峰值偏离起始值多少 = 这次转了多少
             e_peak = max(es, key=abs)
             e_start = es[0]
             t_peak = max(ts, key=abs)
             l_lo = min(ls)
-            r_lo = min(rs)
-            # 判定：err 变化量和转向量
+            # 外轮 = 左右目标里较大的那个，看有没有撞 CHASSIS_TARGET_MAX
+            outer = max(max(ls), max(rs))
             d_err = abs(e_peak - e_start)
+
             if abs(t_peak) < 200:
-                verdict = 'turn 太小，没转'
+                # 同样是"没转"，病因完全不同，必须分开报
+                if abs(e_peak) < 25:
+                    verdict = 'err 太小 -> 直角没识别出来'
+                else:
+                    verdict = 'err 够但 turn 被压 -> 查限幅'
+                n_fail += 1
             elif d_err < 8:
                 verdict = 'err 没继续涨，可能刹住了'
             elif abs(e_peak) > 100:
                 verdict = 'err 触顶，力度不够'
             else:
                 verdict = '有转向'
-            print('    %-4d %-8.2f %-4s %7.1f %7.0f %8.0f %7.0f %s'
+
+            print('    %-4d %-8.2f %-4s %7.1f %7.0f %7.0f %7.0f %s'
                   % (k, st, '+' if v > 0 else '-',
-                     e_peak, t_peak, l_lo, r_lo, verdict))
+                     e_peak, t_peak, outer, l_lo, verdict))
+
+        print()
+        print('  小结: %d 个直角里 %d 个没转成' % (len(segs), n_fail))
+        if n_fail:
+            print('        看上面那些没转的 err峰：')
+            print('          err < 25  -> 视觉没认出直角，调 BIAS/CORNER 参数')
+            print('          err > 25  -> 认出来了但转不动，查限幅/速度')
 
     # ---- 速度 ----
     spd = [r[1 + IX['spd']] for r in rows]
@@ -234,16 +264,24 @@ def report(rows):
 
     # ---- 速度环跟随 ----
     print()
-    print('  [速度环跟随]  act 相对 tgt 的滞后')
+    print('  [速度环跟随]  act 相对 tgt 的滞后（只算在跑、目标>300 的帧）')
     for side in ('L', 'R'):
         tgt = [r[1 + IX['tgt' + side]] for r in rows]
         act = [r[1 + IX['act' + side]] for r in rows]
         diffs = [abs(a - t) for a, t in zip(act, tgt) if t > 300]
         if diffs:
             diffs.sort()
-            print('    %s 轮 中位偏差 %4.0f RPM   p90 %4.0f   max %4.0f'
-                  % (side, diffs[len(diffs) // 2],
-                     diffs[int(len(diffs) * 0.9)], diffs[-1]))
+            n2 = len(diffs)
+            med = diffs[n2 // 2]
+            p90 = diffs[int(n2 * 0.9)]
+            # 用目标中位数换算相对偏差，停车帧已经排除了
+            ref = sorted(t for t in tgt if t > 300)
+            ref = ref[len(ref) // 2] if ref else 1
+            print('    %s 轮 中位偏差 %4.0f RPM (%.1f%%)  p90 %4.0f (%.1f%%)  max %4.0f'
+                  % (side, med, 100.0 * med / max(ref, 1),
+                     p90, 100.0 * p90 / max(ref, 1), diffs[-1]))
+        else:
+            print('    %s 轮 没有目标>300 的帧' % side)
 
     # ---- 异常 ----
     print()

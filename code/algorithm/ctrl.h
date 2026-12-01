@@ -60,7 +60,7 @@
  * 出厂值本体在 tune.c 的 g_tune_items[] 里，只有那一份。
  */
 #define CTRL_CRUISE_MIN         (600.0f)
-#define CTRL_CRUISE_MAX         (3000.0f)
+#define CTRL_CRUISE_MAX         (4000.0f)
 
 /* 内轮死区 (RPM)  -- 实测值
  * 低于这个转速电机不转. 用于 base 的下限计算, 不用于差速限制

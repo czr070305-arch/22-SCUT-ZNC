@@ -1,0 +1,310 @@
+# -*- coding: utf-8 -*-
+"""录一圈遥测 + 跑完自动出报告。
+
+为什么不用 telemetry.py 实时看：
+    固件 100Hz 发数据，终端一屏 30 行，一秒刷三屏。
+    眼睛追不上，而且真正有用的信息（直角误报几次、减速触发几次、
+    哪里顿挫）要统计出来才看得见，实时滚屏看不出来。
+
+用法：
+    py -3 capture/lap_log.py -p COM11                    # 跑，看到 Ctrl+C 停
+    py -3 capture/lap_log.py -p COM11 --auto 30          # 30 秒自动停
+    py -3 capture/lap_log.py -p COM11 --report cap.csv   # 只分析已有日志
+
+它会输出：
+    - 基础统计：帧数、时长、帧率
+    - 直角判据 cdir：触发了几次、每次持续多久、有没有在直道上误报
+    - 减速 spd：触发了多少次、平均补偿了多少 RPM
+    - 元素状态 state / isle / fork：有没有误判
+    - 速度环跟随质量：act 跟 tgt 差多少
+    - 异常检测：err 长时间触顶、turn 反复换向（画龙）
+"""
+import argparse
+import os
+import sys
+import time
+
+try:
+    import serial
+except ImportError:
+    print('需要 pyserial:  py -3 -m pip install pyserial')
+    sys.exit(1)
+
+COLS = ['tgtL', 'tgtR', 'actL', 'actR', 'outL', 'outR',
+        'err', 'turn', 'spd', 'state', 'cdir', 'cruise',
+        'isle', 'fork', 'mode', 'serr']
+
+IX = {n: i for i, n in enumerate(COLS)}
+
+
+# ============================================================================
+# 采集
+# ============================================================================
+def capture(port, baud, seconds, out_path):
+    try:
+        ser = serial.Serial(port, baud, timeout=0.05)
+    except Exception as e:
+        print('打不开串口: %s' % e)
+        print('  VOFA+ / telemetry.py / tune_run.py 是不是还开着？')
+        return None
+
+    rows = []
+    t0 = time.monotonic()
+    buf = b''
+    print('录制中... Ctrl+C 停止' if seconds <= 0 else '录制 %.0f 秒...' % seconds)
+    print('-' * 60)
+    try:
+        while True:
+            now = time.monotonic() - t0
+            if 0 < seconds <= now:
+                break
+            chunk = ser.read(512)
+            if not chunk:
+                continue
+            buf += chunk
+            while b'\n' in buf:
+                raw, buf = buf.split(b'\n', 1)
+                raw = raw.strip()
+                if not raw or b'CTRL' in raw:
+                    continue
+                p = raw.decode('ascii', 'replace').split(',')
+                if len(p) != len(COLS):
+                    continue
+                try:
+                    v = [int(x) for x in p]
+                except ValueError:
+                    continue
+                rows.append([now] + v)
+                if len(rows) % 100 == 0:
+                    print('  %5.1fs  %5d 帧  err=%6.1f  cdir=%+d  spd=%3d'
+                          % (now, len(rows), v[IX['err']] / 10.0,
+                             v[IX['cdir']], v[IX['spd']]))
+    except KeyboardInterrupt:
+        print()
+        print('手动停止。')
+    finally:
+        ser.close()
+
+    if not rows:
+        print('没收到数据。检查串口和固件。')
+        return None
+
+    d = os.path.dirname(out_path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d)
+    with open(out_path, 'w', encoding='utf-8', buffering=1) as f:
+        f.write('t,' + ','.join(COLS) + '\n')
+        for r in rows:
+            f.write('%.4f,' % r[0] + ','.join(str(x) for x in r[1:]) + '\n')
+    print('已保存: %s (%d 帧)' % (out_path, len(rows)))
+    return rows
+
+
+def load(path):
+    rows = []
+    with open(path, encoding='utf-8') as f:
+        f.readline()
+        for ln in f:
+            p = ln.strip().split(',')
+            if len(p) != len(COLS) + 1:
+                continue
+            try:
+                rows.append([float(p[0])] + [int(x) for x in p[1:]])
+            except ValueError:
+                continue
+    return rows
+
+
+# ============================================================================
+# 分析
+# ============================================================================
+def runs_of(seq):
+    """把 (值, 时间) 序列切成连续同值的段。返回 [(值, 起始t, 时长, 帧数)]"""
+    out = []
+    if not seq:
+        return out
+    cur = seq[0][0]
+    start = seq[0][1]
+    cnt = 1
+    prev_t = seq[0][1]
+    for v, t in seq[1:]:
+        if v == cur:
+            cnt += 1
+            prev_t = t
+        else:
+            out.append((cur, start, prev_t - start, cnt))
+            cur = v
+            start = t
+            cnt = 1
+            prev_t = t
+    out.append((cur, start, prev_t - start, cnt))
+    return out
+
+
+def report(rows):
+    n = len(rows)
+    dur = rows[-1][0] - rows[0][0]
+    print()
+    print('=' * 66)
+    print('  报告')
+    print('=' * 66)
+    print('  帧数 %d   时长 %.2fs   帧率 %.0f Hz'
+          % (n, dur, n / max(dur, 1e-6)))
+
+    # ---- 直角判据 ----
+    cdir = [(r[1 + IX['cdir']], r[0]) for r in rows]
+    segs = [s for s in runs_of(cdir) if s[0] != 0]
+    print()
+    print('  [直角判据 cdir]')
+    if not segs:
+        print('    全程没触发 —— 这一圈没跑直角，或者直角全部漏检')
+    else:
+        durs = [s[2] for s in segs]
+        print('    触发 %d 次，平均持续 %.2fs，最长 %.2fs'
+              % (len(segs), sum(durs) / len(durs), max(durs)))
+        # 连续两次触发间隔 < 0.2s 视作同一个直角（确认门控抖动）
+        merged = 1
+        for a, b in zip(segs, segs[1:]):
+            if b[1] - (a[1] + a[2]) >= 0.2:
+                merged += 1
+        print('    合并相邻后约 %d 个直角（间隔 >0.2s 才算新的）' % merged)
+        short = [s for s in segs if s[2] < 0.06]
+        if short:
+            print('    [!] %d 次持续时间 <60ms（3 帧以内），可能是误报'
+                  % len(short))
+        spd_now = [r[1 + IX['spd']] for r in rows]
+        print('    减速触发帧占比 %.0f%%'
+              % (100.0 * sum(1 for s in spd_now if s < 100) / max(n, 1)))
+
+        # ---- 逐次诊断：这次直角到底转没转 ----
+        print()
+        print('  [逐次直角] 每次触发时 err 峰值、转向量、是否真的转了')
+        print('    %-4s %-8s %-4s %7s %7s %8s %7s %s'
+              % ('#', '时间', '方向', 'err峰', 'turn峰', '左轮', '右轮', '判定'))
+        print('    ' + '-' * 64)
+        for k, (v, st, du, cnt) in enumerate(segs, 1):
+            win = [r for r in rows if st <= r[0] <= st + du]
+            if not win:
+                continue
+            es = [r[1 + IX['err']] / 10.0 for r in win]
+            ts = [r[1 + IX['turn']] for r in win]
+            ls = [r[1 + IX['tgtL']] for r in win]
+            rs = [r[1 + IX['tgtR']] for r in win]
+            # 峰值偏离起始值多少 = 这次转了多少
+            e_peak = max(es, key=abs)
+            e_start = es[0]
+            t_peak = max(ts, key=abs)
+            l_lo = min(ls)
+            r_lo = min(rs)
+            # 判定：err 变化量和转向量
+            d_err = abs(e_peak - e_start)
+            if abs(t_peak) < 200:
+                verdict = 'turn 太小，没转'
+            elif d_err < 8:
+                verdict = 'err 没继续涨，可能刹住了'
+            elif abs(e_peak) > 100:
+                verdict = 'err 触顶，力度不够'
+            else:
+                verdict = '有转向'
+            print('    %-4d %-8.2f %-4s %7.1f %7.0f %8.0f %7.0f %s'
+                  % (k, st, '+' if v > 0 else '-',
+                     e_peak, t_peak, l_lo, r_lo, verdict))
+
+    # ---- 速度 ----
+    spd = [r[1 + IX['spd']] for r in rows]
+    nslow = sum(1 for s in spd if s < 100)
+    print()
+    print('  [速度]')
+    print('    spd=100 占 %.0f%%   spd<100 占 %.0f%%'
+          % (100.0 * (n - nslow) / max(n, 1), 100.0 * nslow / max(n, 1)))
+    if nslow:
+        vals = [s for s in spd if s < 100]
+        print('    减速时平均降到 %d%%（%d 帧）'
+              % (sum(vals) / len(vals), len(vals)))
+
+    # ---- 元素误判 ----
+    print()
+    print('  [元素状态]')
+    for name in ('state', 'isle', 'fork'):
+        vals = [r[1 + IX[name]] for r in rows]
+        nz = sum(1 for v in vals if v != 0)
+        mx = max(vals) if vals else 0
+        print('    %-6s 非零 %4d 帧 (%4.1f%%)   最大 %d'
+              % (name, nz, 100.0 * nz / max(n, 1), mx))
+
+    # ---- 速度环跟随 ----
+    print()
+    print('  [速度环跟随]  act 相对 tgt 的滞后')
+    for side in ('L', 'R'):
+        tgt = [r[1 + IX['tgt' + side]] for r in rows]
+        act = [r[1 + IX['act' + side]] for r in rows]
+        diffs = [abs(a - t) for a, t in zip(act, tgt) if t > 300]
+        if diffs:
+            diffs.sort()
+            print('    %s 轮 中位偏差 %4.0f RPM   p90 %4.0f   max %4.0f'
+                  % (side, diffs[len(diffs) // 2],
+                     diffs[int(len(diffs) * 0.9)], diffs[-1]))
+
+    # ---- 异常 ----
+    print()
+    print('  [异常检测]')
+    errs = [r[1 + IX['err']] / 10.0 for r in rows]
+    sat = sum(1 for e in errs if abs(e) >= 109.0)
+    if sat:
+        print('    [!] err 撞限幅 110px 共 %d 帧 (%.1f%%)'
+              % (sat, 100.0 * sat / n))
+    else:
+        print('    err 没撞限幅（最大 %.1fpx）' % max(abs(e) for e in errs))
+
+    turns = [r[1 + IX['turn']] for r in rows]
+    flips = 0
+    last = 0
+    for t in turns:
+        s = 1 if t > 50 else (-1 if t < -50 else 0)
+        if s != 0 and last != 0 and s != last:
+            flips += 1
+        if s != 0:
+            last = s
+    print('    turn 换向 %d 次（%s）'
+          % (flips, '可能画龙' if flips > dur * 8 else '正常'))
+
+    modes = set(r[1 + IX['mode']] for r in rows)
+    if modes != {0}:
+        print('    [!] 模式码 %s —— 有注入/虚拟小车数据混进来了' % modes)
+
+
+def main():
+    ap = argparse.ArgumentParser(description='录遥测 + 自动分析报告')
+    ap.add_argument('-p', '--port', default='', help='串口，如 COM11')
+    ap.add_argument('-b', '--baud', type=int, default=115200)
+    ap.add_argument('-o', '--out', default='', help='CSV 输出路径')
+    ap.add_argument('--auto', type=float, default=0,
+                    help='录多少秒后自动停（0=一直录到 Ctrl+C）')
+    ap.add_argument('--report', default='', help='只分析已有 CSV，不连串口')
+    a = ap.parse_args()
+
+    if a.report:
+        if not os.path.exists(a.report):
+            print('文件不存在: %s' % a.report)
+            return 1
+        rows = load(a.report)
+        if not rows:
+            print('文件里没有有效数据')
+            return 1
+        report(rows)
+        return 0
+
+    if not a.port:
+        print('要么给 -p COM11 录数据，要么给 --report xxx.csv 分析已有文件')
+        return 1
+
+    out = a.out or ('capture/logs/lap_%s.csv'
+                    % time.strftime('%Y%m%d_%H%M%S'))
+    rows = capture(a.port, a.baud, a.auto, out)
+    if rows:
+        report(rows)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -8,7 +8,11 @@
 #define FLASH_PARAM_PAGE        (3)
 
 //数据有效性标志
-#define FLASH_PARAM_MAGIC       (0x54554E49)    //ASCII "TUNG", 第五版: 同步 tune.c 默认值(KP_CR=250/LOOK=40/Speed=1000)
+/* 2026-12-01 第六版：转向参数默认值改成桌面自动调参结果
+ *   KP_LN 140->300  KP_CR 350->250  KD_CR 0->40  TMAX 2200->3000
+ * MAGIC 换掉，让片上存的旧参数自动失效，上电走 tune_load_factory()。
+ * 不换的话 flash_param_load 会读到旧值，新默认值永远不生效。 */
+#define FLASH_PARAM_MAGIC       (0x54554E4B)    //ASCII "TUNK", 第七版(加超转)
 // 2026-11-30: TUNE_COUNT 9->10 (新增 KD_CR), 旧数据长度不再匹配
 // 2026-11-24: 换无畸变镜头，旧 Flash 里的转向参数(KP_LN=110/KP_CR=200)
 // 是按鱼眼镜头调的，不再适用。改 MAGIC 让旧数据自动失效，

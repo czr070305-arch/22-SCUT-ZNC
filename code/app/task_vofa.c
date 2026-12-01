@@ -84,7 +84,7 @@ static uint8 vofa_i32_to_str(int32 v, char *buf)
 //拼一帧 FireWater 数据: v0,v1,...,v5\n
 static uint16 vofa_build_frame(void)
 {
-    int32  v[15];
+    int32  v[16];
     uint16 n = 0;
     uint8  i;
 
@@ -110,14 +110,17 @@ static uint16 vofa_build_frame(void)
      * 再决定 CFG_ISLE_MIN_ROWS 和 CFG_ISLE_ENTRY_ROWS 该设多少。 */
     v[12] = g_isle_rows;
     v[13] = g_fork_rows;
-    /* 2026-12-01 调参期：注入标志 0/1，用来区分
-     * "err 是我灌的" 还是 "视觉给的"。稳定后删掉这一通道。 */
-    v[14] = ctrl_err_override_active();
+    /* 2026-12-01 调参期：
+     *   v[14] 模式码 0=视觉 1=开环注入 2=闭环虚拟小车
+     *   v[15] 闭环时的虚拟 err x10（开环/视觉时无意义）
+     * 稳定后删掉这两通道。 */
+    v[14] = ctrl_sim_active() ? 2 : (ctrl_err_override_active() ? 1 : 0);
+    v[15] = (int32)(ctrl_sim_err() * 10.0f);
 
-    for(i = 0; i < 15; i ++)
+    for(i = 0; i < 16; i ++)
     {
         n += vofa_i32_to_str(v[i], &vofa_tx[n]);
-        vofa_tx[n ++] = (i < 14) ? ',' : '\n';
+        vofa_tx[n ++] = (i < 15) ? ',' : '\n';
     }
 
     return n;
@@ -402,6 +405,10 @@ static void vofa_exit(void)
     vofa_tgt_r   = 0;
     vofa_step_on = 0;
 
+    /* 必须停控制环。只调 chassis_stop 的话，下一拍 TIM7 的
+     * ctrl_tick() 还在 RUN 状态，4ms 后又把目标速度发下去，
+     * 电机重新转起来，看起来就是"发了 STOP 但车不停"。 */
+    ctrl_stop();
     chassis_stop();
 
     vofa_online = 0;
@@ -653,10 +660,36 @@ static void vofa_handle_cmd(const char *cmd)
      *                       5=SLOPE 6=TMAX 7=SLOW 8=Speed 9=THRE 10=ERR_LP
      * val 是存储值(请看 dec 小数位): BIAS=20 传 20,
      * KP_CR=37.0 传 370。可用 T?回显全部当前值。 */
-    /* ---- EX 退出 err 注入 ---- */
+    /* ---- S=<err> 闭环调参：固件里跑虚拟小车 ----
+     * 和 E= 的区别：
+     *   E=60  开环，err 恒为 60，车原地转圈，用来测"转向量多大"
+     *   S=60  闭环，err 从 60 开始，随控制动作自己回 0，
+     *         用来测"回正快不快、有没有超调"
+     * 桌面调参主要用 S=。退出都用 EX。 */
+    if(vofa_cmd_is(cmd, "S=", 2))
+    {
+        int32 raw;
+
+        if(!vofa_parse_fixed3(cmd + 2, &raw))
+        {
+            vofa_ack("CTRL ERR S PARSE");
+            return;
+        }
+        ctrl_set_sim(1, (float)raw * 0.001f);
+        ctrl_set_cruise(tune_get(TUNE_CRUISE));
+        ctrl_start();
+        vofa_ack("CTRL OK S");
+        return;
+    }
+
+    /* ---- EX 退出 err 注入 / 闭环 ---- */
     if(vofa_cmd_is(cmd, "EX", 2))
     {
         ctrl_set_err_override(0, 0.0f);
+        ctrl_set_sim(0, 0.0f);
+        /* 退出注入必须同时停控制环，否则 E=/S= 起的那台
+         * ctrl_tick 还在 RUN 状态，会继续按旧 err 输出。 */
+        ctrl_stop();
         vofa_ack("CTRL OK EX");
         return;
     }
@@ -699,12 +732,12 @@ static void vofa_handle_cmd(const char *cmd)
             const char *tag = "CTRL T ";
             uint8  k;
 
-            while(' ' != tag[n]) { bb[n] = tag[n]; n ++; }
+            while('\0' != tag[n]) { bb[n] = tag[n]; n ++; }
             for(k = 0; k < TUNE_COUNT; k ++)
             {
                 if(n > 110) { break; }
                 n += vofa_i32_to_str(g_tune[k], &bb[n]);
-                bb[n ++] = (k + 1 < TUNE_COUNT) ? ',' : ' ';
+                bb[n ++] = (k + 1 < TUNE_COUNT) ? ',' : '\0';
             }
             vofa_ack(bb);
             return;

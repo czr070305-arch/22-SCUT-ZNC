@@ -219,6 +219,18 @@ void ctrl_set_err_override(uint8 on, float err);
 //当前是否处于 err 注入（1=是）
 uint8 ctrl_err_override_active(void);
 
+/* 闭环调参模式：固件里跑一台虚拟小车，err 由虚拟横移和车头角算出来，
+ * 会随控制动作自己回 0。用来在桌面上评估超调/稳定时间。
+ *   on=1 开启，base_err 是初始扰动（和 E= 的含义一样，px）
+ *   on=0 关闭，交还视觉 */
+void  ctrl_set_sim(uint8 on, float base_err);
+
+//当前是否处于闭环调参模式
+uint8 ctrl_sim_active(void);
+
+//闭环模式当前虚拟 err（开环/视觉模式下无意义）
+float ctrl_sim_err(void);
+
 /* The vision/control bridge selects this exit-only speed profile. */
 enum {
     CTRL_EXIT_OFF = 0,

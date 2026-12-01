@@ -1267,12 +1267,19 @@ void track_steer(void)
         }
     }
 
-    /* 折角时额外往弯里推一点，补偿"单点前瞻"看不出 90° 以上的折 */
-#if (CFG_CORNER_ENABLE)
-    if (g_corner_dir != 0) {
-        err += (float)g_corner_dir * tune_get(TUNE_CORNER_BIAS);   /* TRACK 页 BIAS */
+    /* 折角时额外往弯里推一点，补偿"单点前瞻"看不出 90° 以上的折。
+     *
+     * 2026-12-01: 不再挂在 CFG_CORNER_ENABLE 下面。
+     * 那个宏同时控制"前瞻点搬到横臂"和这个偏置，两件事耦合，
+     * 想单独调偏置必须把前瞻也一起打开，没法做对照实验。
+     * 现在 BIAS 只看 TRACK 页的数值，0 = 关闭，和前瞻彻底独立。
+     *
+     * 用途：车到直角时往往不是正对着横臂（连续直角更明显），
+     * 纯巡线算出的 err 偏小，转不过去。这里按折角方向硬加一点。
+     * 范围 0~50（TRACK 页 BIAS），建议从 15 起试。 */
+    if ((g_corner_dir != 0) && !g_island_on && !g_exit_active) {
+        err += (float)g_corner_dir * tune_get(TUNE_CORNER_BIAS);
     }
-#endif
 
     /* ---- 环岛"往弯里推" ----
      * 仿真那边是靠前馈差速（FF_ISLAND = 20%）把车压进环的，车上没有

@@ -58,6 +58,25 @@ static volatile uint8 s_damp_enable = 1;
 static volatile float s_err_override = 0.0f;
 static volatile uint8 s_err_override_on = 0;
 
+/* ---- 闭环调参模式（S=<err>） ----
+ * 和开环注入的区别：开环 E=xx 时 err 恒为 xx，车原地转圈；
+ * 闭环 S=xx 时固件里跑一台虚拟小车，err 由两个虚拟状态算出来：
+ *   横向偏移 vx，车头偏角 vth
+ * 每 20ms 更新一次，和真实视觉帧率一致。改参数就能看到
+ * "err 冲回 0 的过程"，桌面上就能评估超调和稳定时间。
+ *
+ * 为什么需要：真车闭环必须有真图像，桌面没有。虚拟小车里
+ * 误差到轮速的关系是纯运动学，参数固定，所以是"在电脑上跑"——
+ * 唯一没被验证的是车体惯性，但趋势和参数相对关系是对的。 */
+static volatile uint8 s_sim_on    = 0;
+static volatile float s_sim_vx    = 0.0f;   /* 虚拟横移 cm, 右正 */
+static volatile float s_sim_vth   = 0.0f;   /* 虚拟车头 deg, 右正 */
+static volatile uint8 s_sim_sub   = 0;      /* 20ms 分频计数 */
+static volatile float s_sim_err   = 0.0f;   /* 当前虚拟 err, 遥测用 */
+static volatile float s_sim_derr  = 0.0f;
+static volatile float s_sim_prev  = 0.0f;
+static volatile float s_sim_base  = 0.0f;   /* 初始扰动，整个仿真期间不变 */
+
 //运行状态
 static volatile ctrl_state_enum ctrl_state = CTRL_STATE_IDLE;
 
@@ -175,6 +194,118 @@ void ctrl_set_error(float err, uint8 valid)
     }
 }
 
+//==================== 闭环调参：虚拟小车 ====================
+
+/* 一圈虚拟小车。和真实赛道的差别只有：没有图像、没有惯性。
+ * 这一段的误差到轮速关系是纯运动学，和真车一致。
+ *
+ * 每拍做三件事：
+ *   1. 虚拟横向位置和车头角按上一拍的轮速积分
+ *   2. 用它们算出这一拍的 err
+ *   3. 算出该给的 derr
+ * 车速换算用 SPEED_REF 当参考：Speed 越多快，几何上等效
+ * 于"车跑得更快"，但横移量是按轮速差算的，所以速度高低
+ * 不影响回正过程本身，只影响横向漂移比例。 */
+
+#define SIM_LAT_K      (2.7f)   /* 横移 1cm -> err 变化多少 px */
+#define SIM_HEAD_K     (1.5f)   /* 车头偏 1 度 -> err 变化多少 px */
+#define SIM_WHEELBASE  (24.0f)  /* 轮距 cm */
+#define SIM_ERR_CLAMP  (110.0f) /* 视觉侧 err 硬限幅，和 vision 一致 */
+#define SIM_DERR_CLAMP (25.0f)  /* 等于 ctrl_set_error 里的帧差限幅 */
+
+static void sim_step(float dt_s)
+{
+    float vcm;          /* 两轮平均线速度 cm/s */
+    float wdeg;         /* 角速度 deg/s */
+    float e;
+    float dd;
+
+    /* 符号约定（依据 hw_encoder.h:53 "小车前进时 get_speed() 返回正数"）：
+     *   两轮正 = 前进
+     *   左轮快右轮慢 = 车右转。定义 vth > 0 为右转，则 vth_dot ∝ (L - R)
+     *   vx > 0 为车向右偏
+     *
+     * 视觉关系：车右转或右偏，画面里的线都会相对往左走，err 减小。
+     *   所以 err = err0 - LAT*vx - HEAD*vth
+     * （写成加号会是正反馈，err 一路冲到限幅，车原地打转）
+     *
+     * 比例系数 0.0909 把 RPM 换成 cm/s，只决定"虚拟小车跑多快"，
+     * 不参与物理结论。Speed=2200 时约 200cm/s。 */
+    vcm  = (ctrl_out_left + ctrl_out_right) * 0.5f * 0.0909f;
+    wdeg = (ctrl_out_left - ctrl_out_right) * 0.0909f / SIM_WHEELBASE * 57.29578f;
+
+    s_sim_vth += wdeg * dt_s;
+    s_sim_vx  += vcm * (s_sim_vth * 0.0174533f) * dt_s;
+
+    /* 基准用 s_sim_base（设置时定死），不能用 s_err_override——
+     * 它下面会被写成 e，下一拍再拿它当基准就成了自反馈。 */
+    e = s_sim_base - SIM_LAT_K * s_sim_vx - SIM_HEAD_K * s_sim_vth;
+    if(e >  SIM_ERR_CLAMP) e =  SIM_ERR_CLAMP;
+    if(e < -SIM_ERR_CLAMP) e = -SIM_ERR_CLAMP;
+
+    dd = e - s_sim_prev;
+    if(dd >  SIM_DERR_CLAMP) dd =  SIM_DERR_CLAMP;
+    if(dd < -SIM_DERR_CLAMP) dd = -SIM_DERR_CLAMP;
+    s_sim_prev = e;
+
+    s_sim_err  = e;
+    s_sim_derr = dd;
+    s_err_override = e;
+    s_ctrl_derr    = dd;
+}
+
+/* 开关闭环模式。on=1 时用 base 当初始扰动（err 起点），
+ * 虚拟状态全部归零重新开始。 */
+void ctrl_set_sim(uint8 on, float base_err)
+{
+    if(!(base_err == base_err)) base_err = 0.0f;
+    if(base_err >  110.0f) base_err =  110.0f;
+    if(base_err < -110.0f) base_err = -110.0f;
+
+    /* 直接把 valid 拉 1 并清丢线计时。
+     * 不能指望 ctrl_set_error() 去置位——它只由 Track 页面的
+     * 主循环调用，桌面上不在那个页面，valid 会一直是 0，
+     * ctrl_tick 卡在丢线 HOLD 分支，虚拟小车根本推不动。 */
+    {
+        uint32 primask = interrupt_global_disable();
+        ctrl_err_valid = 1;
+        ctrl_lost_ms   = 0;
+        interrupt_global_enable(primask);
+    }
+
+    s_sim_on       = (on != 0) ? 1 : 0;
+    s_sim_base     = base_err;
+    s_err_override = base_err;
+    s_sim_vx     = 0.0f;
+    s_sim_vth    = 0.0f;
+    s_sim_sub    = 0;
+    s_sim_err    = base_err;
+    s_sim_derr   = 0.0f;
+    s_sim_prev   = base_err;
+    s_ctrl_derr  = 0.0f;
+    s_err_override_on = 1;
+    if(0 == s_sim_on)
+    {
+        /* 退出时把 valid 交还视觉，否则会一直以为有线。 */
+        uint32 primask = interrupt_global_disable();
+        s_err_override_on = 0;
+        ctrl_err_valid    = 0;
+        interrupt_global_enable(primask);
+    }
+}
+
+uint8 ctrl_sim_active(void)
+{
+    return s_sim_on;
+}
+
+float ctrl_sim_err(void)
+{
+    return s_sim_err;
+}
+
+//==================== 开环 err 注入 ====================
+
 /* VOFA err 注入开关。on=1 开启（err 取传入值），on=0 退出注入，
  * 下一帧视觉结果接管。开的时候顺便把 err 写进去，
  * 免得下发 E=xx 之后还要等一次视觉周期。 */
@@ -202,17 +333,23 @@ void ctrl_set_err_override(uint8 on, float err)
         s_err_override    = err;
         s_ctrl_derr       = dd;
         s_err_override_on = 1;
+        /* 同 ctrl_set_sim：不依赖 Track 页面把 valid 拉起来。 */
+        ctrl_err_valid    = 1;
+        ctrl_lost_ms      = 0;
         interrupt_global_enable(primask);
     }
     else
     {
+        uint32 primask = interrupt_global_disable();
         s_err_override_on = 0;
+        ctrl_err_valid    = 0;
+        interrupt_global_enable(primask);
     }
 }
 
 uint8 ctrl_err_override_active(void)
 {
-    return s_err_override_on;
+    return (uint8)((s_err_override_on || s_sim_on) ? 1 : 0);
 }
 
 void ctrl_set_corner_speed(uint8 percent)
@@ -483,15 +620,30 @@ void ctrl_tick(void)
             ctrl_ramp_ms += CTRL_PERIOD_MS;
         }
 
+        /* 闭环模式：虚拟小车按 20ms 更新，模拟视觉帧率 50Hz。
+         * 控制还是 250Hz，两次视觉帧之间 err 保持不变（和真车一样），
+         * 这样测出来的超调/振荡才和实车上一致。
+         * CTRL_PERIOD_MS=4, 所以 5 拍 = 20ms。 */
+        if(s_sim_on)
+        {
+            s_sim_sub ++;
+            if(s_sim_sub >= 5)
+            {
+                s_sim_sub = 0;
+                sim_step(0.020f);
+            }
+        }
+
         /* 注入时用 s_err_override 作为 err 源：分段增益和 PID 反馈都用它。
          * 否则视觉帧被拒后 ctrl_err 停在旧值，KP 会一直卡在错误档位。 */
         float fb  = s_err_override_on ? s_err_override : ctrl_err;
         float dfb = s_ctrl_derr;
 
-        if(s_err_override_on)
+        if(s_err_override_on && (0 == s_sim_on))
         {
-            /* 注入的 d_err 只在命令到达那一帧有意义，用过就清。
-             * 不清的话 Kd 项成了常值偏置，阶跃响应会被测歪。 */
+            /* 开环注入的 d_err 只在命令到达那一帧有意义，用过就清。
+             * 不清的话 Kd 项成了常值偏置，阶跃响应会被测歪。
+             * 闭环模式每 20ms 都有新的 derr，不能清。 */
             s_ctrl_derr = 0.0f;
         }
 
@@ -502,13 +654,12 @@ void ctrl_tick(void)
 
         //标准写法: target=0, feedback=err. 内部 e = -err.
         //err > 0 -> e < 0 -> turn < 0 -> left 慢 -> 右转
-        /* out_max 至少等于巡航速度: 保证任何速度上内轮都能到 0。
-         * TMAX < Speed 时，内轮最低只能到 Speed-TMAX，转弯半径变大。 */
-        {
-            float om = tune_get(TUNE_TURN_MAX);
-            if (om < ctrl_cruise) { om = ctrl_cruise; }
-            ctrl_turn_pid.out_max = om;
-        }
+        /* TMAX 直接作为 PID 输出上限，不再被 max() 抬到巡航速度。
+         * 2026-12-01 修：原来 om = max(TMAX, cruise)，而 cruise 就是
+         * Speed，导致 TMAX 永远被吃掉，面板上拧它没有任何效果。
+         * 现在 TMAX 是真正的差速上限。TMAX > Speed 时仍被下面的
+         * turn_lim 截到 base，因为内轮最低到 0，再大没有意义。 */
+        ctrl_turn_pid.out_max = tune_get(TUNE_TURN_MAX);
         turn = PID_Calc(&ctrl_turn_pid, 0.0f, fb);
 
         /* ---- 大误差帧级微分阻尼 ----
@@ -533,6 +684,32 @@ void ctrl_tick(void)
                 turn -= tune_get(TUNE_KD_CORNER) * w * dfb;
             }
         }
+
+        /* ---- 内轮保底：base 至少等于 |turn| ----
+         *
+         * 问题：turn = Kp*err，而 base = Speed 是固定值。
+         *   Speed=2200、Kp=25 时 err>=88 就 turn>=2200，
+         *   内轮到 0，角速度到物理极限，再大的 err 也转不快。
+         * 而图集实测直角 |err| 中位数 70.9、最大 110。
+         *
+         * 做法：base = max(Speed, |turn|)，保证内轮总能到 0。
+         * 注意不是"整体提速"——那样 base 涨、turn 不涨，
+         * 内轮反而离 0 更远，转弯半径变大，越转越转不过来。
+         *
+         * 用 |turn| 而不是它的倍数：倍数会让内轮 > 0，半径变大。
+         * 等于 |turn| 时半径恒为 轮距/2，是这台车的物理极限。
+         *
+         * 代价：直角时整台车会冲刺到 4000~5000 RPM。
+         * 上限由 TMAX 兜底。 */
+        if((0 == exit_profile) && (0 == corner_profile))
+        {
+            float at = fabsf(turn);
+
+            if(at > base)
+            {
+                base = at;
+            }
+        }
     }
 
     /* PID 输出兜底: KP/KI/KD 万一被 VOFA 设成异常值, 或者 err 里
@@ -545,18 +722,21 @@ void ctrl_tick(void)
     if(turn >  1.0e6f) turn =  1.0e6f;
     if(turn < -1.0e6f) turn = -1.0e6f;
 
-    // Limit steering differential around the fixed cruise target.
-    turn_lim = ((exit_profile || corner_profile) ? base : ctrl_cruise) - CTRL_INNER_WHEEL_MIN_RPM;
+    /* 差速上限直接取 base（已含超转）。
+     * 原来这里是 ((exit||corner) ? base : ctrl_cruise)，
+     * 正常循线时用 ctrl_cruise 绕过了抬高后的 base，超转会失效。
+     * base 在正常分支就等于 ctrl_cruise（未超转时），行为不变。 */
+    turn_lim = base - CTRL_INNER_WHEEL_MIN_RPM;
     if(turn_lim < 0.0f)
     {
         turn_lim = 0.0f;
     }
-    /* 内轮保底 0: turn_lim 至少等于 base，不受 TMAX 限制。
-     * 否则 Speed > TMAX 时内轮最低只能到 Speed-TMAX。
-     * TMAX 只作为 PID 饱底，不再截断球向压力。 */
+    /* 差速上限 = min(base, TMAX)。
+     * base 是内轮刚好到 0 的那一点，超过就没有物理意义（内轮不会反转），
+     * 所以 TMAX > Speed 不会有额外效果。TMAX < Speed 时才会真正限制转向，
+     * 这是"我想限制转弯幅度"的用法。 */
     {
         float tl = tune_get(TUNE_TURN_MAX);
-        if (tl < base) { tl = base; }
         if(turn_lim > tl)
         {
             turn_lim = tl;
@@ -597,6 +777,7 @@ void ctrl_get_output(float *left_rpm, float *right_rpm, float *turn)
 float ctrl_get_error(void)
 {
     /* 注入时视觉不动，取值也走注入，遥测通道才对得上。 */
+    if(s_sim_on) return s_sim_err;
     if(s_err_override_on) return s_err_override;
     return ctrl_err;
 }

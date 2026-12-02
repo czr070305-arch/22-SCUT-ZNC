@@ -349,6 +349,9 @@ def main():
     ap.add_argument('--step-small', type=float, default=STEP_SMALL,
                     help='直线阶跃幅值 px（默认 %g）。降到 4~5 才能测出 KP_LN '
                          '之间的差别，10 已经全部触底稳在 0.000s' % STEP_SMALL)
+    ap.add_argument('--speed', type=float, default=SPEED_BASE,
+                    help='巡航速度 RPM（默认 %g）。改了 Speed 一定要同步传这个，'
+                         '否则脚本会把片上速度改回默认值' % SPEED_BASE)
     ap.add_argument('--yes', action='store_true', help='跳过 5 秒倒计时')
     ap.add_argument('--verbose', action='store_true', help='打印直线原始曲线前 14 帧')
     ap.add_argument('-o', '--outdir', default='capture/logs',
@@ -378,9 +381,9 @@ def main():
         print('固件回显 T?: %s' % lk.send_cmd('T?'))
 
         lk.send_cmd('T=%d,%d' % (T_TMAX, TMAX_BASE))
-        lk.send_cmd('T=%d,%d' % (T_SPEED, SPEED_BASE))
+        lk.send_cmd('T=%d,%d' % (T_SPEED, int(a.speed)))
         lk.send_cmd('T=%d,0' % T_KD)          # 先清 KD，每组组合里会再写
-        print('已设 TMAX=%d  Speed=%d  KD=0' % (TMAX_BASE, SPEED_BASE))
+        print('已设 TMAX=%d  Speed=%d  KD=0' % (TMAX_BASE, int(a.speed)))
 
         if a.stage == 'coarse':
             kp_lns = [10, 25, 50, 100]
@@ -468,7 +471,7 @@ def main():
             ms = average_metrics(mss)
             mc = average_metrics(mcs)
             sc = 0.5 * score(ms, False) + 0.5 * score(mc, True)
-            note = outer_note(kl / 10.0, kc / 10.0, SPEED_BASE, TMAX_BASE)
+            note = outer_note(kl / 10.0, kc / 10.0, a.speed, TMAX_BASE)
             results.append(dict(kl=kl, kc=kc, kd=kd,
                                 ms=ms, mc=mc, sc=sc, note=note))
 
@@ -485,7 +488,7 @@ def main():
         print()
         print('  [外轮] 列 = Speed=%d 下 err=70/92 时实际拿到的 turn，'
               '括号是外轮撞 %.0f RPM 被砍掉的比例'
-              % (SPEED_BASE, OUTER_WHEEL_CAP))
+              % (int(a.speed), OUTER_WHEEL_CAP))
         print('  固件虚拟小车不模拟这个封顶，所以"直角 S=70"列的数字偏乐观；')
         print('  挑参数时以外轮损失小的为准，仿真指标只用来排除振荡。')
 

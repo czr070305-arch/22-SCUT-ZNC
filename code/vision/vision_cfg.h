@@ -239,7 +239,7 @@
 #define CFG_ELEM_TOP_Y       (0)
 
 /* 十字横臂必须在路径两侧各伸出这么长 */
-#define CFG_ISLAND_FORCE     (8)       /* 进岛后"强制咬边"的帧数 */
+#define CFG_ISLAND_FORCE     (5)       /* 进岛后"强制咬边"的帧数 */
 #define CFG_ELEM_CD          (22)       /* 元素冷却帧数（防止同一次元素被反复触发） */
 #define CFG_ISLAND_SIDE      (0)        /* 进岛方向：0=自动 / +1 强制右 / -1 强制左 */
 #define CFG_ISLAND_MIN_FRAME (2)       /* 进岛后至少这么多帧才允许判退出 */   /* 2026-11-24: 10->90，进岛后必须待1.8秒才允许退出，防反复进出 */
@@ -464,7 +464,7 @@
  * 8 像素约等于一个线宽，太小会被爬线噪声带偏。 */
 #define CFG_ISLE_SIDE_MIN_PX   (8)
 
-#define CFG_ISLE_ERR_PUSH    (25.0f)
+#define CFG_ISLE_ERR_PUSH    (15.0f)
 
 /* Keep the tuned entry push, then reduce the steady ring push. */
 #define CFG_ISLE_RUN_ERR_PUSH     (10.0f)

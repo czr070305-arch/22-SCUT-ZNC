@@ -51,7 +51,7 @@
  */
 
 /* 参数个数。加参数：改这里 + tune.c 的 g_tune_items[] + 下面编号宏 */
-#define TUNE_COUNT              (11)
+#define TUNE_COUNT              (15)
 
 /* ---------- 参数编号（即 tune_get 的下标） ---------- */
 #define TUNE_KP_LO              (0)     /* 直线 P */
@@ -65,6 +65,32 @@
 #define TUNE_CRUISE             (8)     /* 巡航 RPM */
 #define TUNE_THRE_BIAS          (9)     /* 二值化阈值偏置 */
 #define TUNE_ERR_LP             (10)    /* err 低通强度 0~95，0=关闭 */
+/* ---- 速度调度（2026-12-03）----
+ * 同一组 KP 换个巡航速度等效增益就变了：
+ *   转弯半径 R = 轮距 * base / (2 * turn)，固定 turn 提速 R 线性变大
+ *   像素误差变化率 d(err)/dt ~ 车速，按固定周期计算的控制器等效增益上升
+ * 所以 2800 调好的参数，跑到 3200 等于偏弱 + 相对更快变。
+ *
+ * 这里让 Kp/Kd 乘一个随巡航速度变化的系数：
+ *   k = 1 + KP_VSCALE * (VREF / cruise - 1)
+ *   cruise = VREF 时 k = 1，TRACK 页看到的值就是实际生效值
+ *   cruise > VREF 时 k < 1，Kp/Kd 自动减小
+ * KP_VSCALE = 0 关闭调度，行为和旧版完全一致。 */
+#define TUNE_KP_VSCALE          (11)    /* 调度强度：存储值 100 = 1.00 */
+#define TUNE_VREF               (12)    /* 调度参考速度 RPM（填跑通那版的速度） */
+/* 曲率前馈（2026-12-03）。视觉得到的二阶差分曲率，换算成
+ * "往前看 30 行处的横向偏移 px"，复用 Kp 的量级，不用另调一套单位。
+ * 0 = 关闭；1.0 = 等效把采样点比 LOOK 再往前挪约 30 行的效果。 */
+#define TUNE_FF_KAPPA           (13)    /* 曲率前馈增益，存储值 100 = 1.00 */
+/* 陀螺仪角速度阻尼（2026-12-03）
+ *
+ * 单位为 RPM/(dps)。直角时车身角速度 200~400dps。
+ *   KD_YAW = 1.0 -> 300dps 时产生 300 RPM 阻尼
+ *   KD_YAW = 2.0 -> 300dps 时产生 600 RPM 阻尼（可能过强）
+ *
+ * 支持负值：IMU 安装方向决定 yaw 符号，先试 1.0，
+ * 如果车越摆越大就改成 -1.0。0 = 关闭。 */
+#define TUNE_KD_YAW             (14)
 
 /* ---------- 当前生效值（控制层直接读） ---------- */
 extern int32 g_tune[TUNE_COUNT];

@@ -45,7 +45,20 @@ static float ctrl_corner_scale = 1.0f;
  * s_ctrl_derr   在 ctrl_set_error() 里按视觉帧差算。
  * s_damp_enable 环岛/出岛时置 0，屏蔽阻尼。 */
 static volatile float s_ctrl_derr = 0.0f;
+/* 前馈输入（2026-12-03）：由 vision 层单独喂，不再混进 err。
+ * slope 单位 px/row，corner 为 -1/0/+1，curv 单位 px/(row*row)。 */
+static volatile float s_ff_slope  = 0.0f;
+static volatile float s_ff_corner = 0.0f;
+static volatile float s_ff_curv   = 0.0f;
+static volatile float s_ff_out    = 0.0f;   /* 上一拍实际叠加的前馈 (RPM) */
+/* 陀螺仪 z 轴角速度（dps，已低通）。2026-12-03 用于过冲阻尼。
+ * 由 task_track 每帧喂，ctrl_tick 每拍读取。 */
+static volatile float s_gyro_z   = 0.0f;
+static volatile float s_gyro_zf  = 0.0f;   /* 低通后 */
+static volatile uint8 s_gyro_ok  = 0;      /* 0=没数据，不参与运算 */
+static volatile uint8 s_gyro_lost = 0;     /* 连续多少拍没喂数据 */
 static volatile uint8 s_have_last_err = 0;
+
 static volatile uint8 s_damp_enable = 1;
 
 /* VOFA err 注入（调参用，不需要真车跑）
@@ -125,6 +138,40 @@ void ctrl_init(void)
 }
 
 //喂入视觉误差
+/* 前馈输入入口。Vision 每帧调用一次；只写值不做计算。 */
+void ctrl_set_feedforward(float slope, float corner, float curv)
+{
+    s_ff_slope  = slope;
+    s_ff_corner = corner;
+    s_ff_curv   = curv;
+}
+
+float ctrl_get_ff(void)
+{
+    return s_ff_out;
+}
+
+/* 陀螺仪角速度入口。
+ *
+ * 低通：视觉帧 50Hz 更新，原始 gyro 噪声约 ±5dps。
+ * 一阶低通 alpha=0.35，等效时间常数 1 帧（20ms），
+ * 小于视觉 2~3 帧的延迟，仍能"抢先"衰减。
+ *
+ * 不做钳位：角速度物理上不会超过 2000dps，超出就是异常，
+ * 由调用方的 hw_imu 有效性负责。 */
+void ctrl_set_gyro_rate(float dps_z)
+{
+    s_gyro_lost = 0;
+    s_gyro_z  = dps_z;
+    s_gyro_zf += CTRL_GYRO_LP_ALPHA * (dps_z - s_gyro_zf);
+    s_gyro_ok = 1;
+}
+
+float ctrl_get_gyro_rate(void)
+{
+    return s_gyro_zf;
+}
+
 void ctrl_set_exit_phase(uint8 phase)
 {
     if (phase > CTRL_EXIT_LOST) { phase = CTRL_EXIT_OFF; }
@@ -252,6 +299,23 @@ static void sim_step(float dt_s)
     s_sim_derr = dd;
     s_err_override = e;
     s_ctrl_derr    = dd;
+
+    /* 2026-12-03：把仿真角速度喂给陀螺仪阻尼项。
+     *
+     * wdeg = (left - right) * ...，正值 = 左转，
+     * 与实车 gyro_z 的约定一致（右转负、左转正），
+     * 所以 KD_YAW 在仿真和实车上是同一个符号。
+     *
+     * 不经过 CTRL_GYRO_LP_ALPHA：仿真算出来的角速度本来就没有噪声，
+     * 再加低通只会引入相位滞后，让 KD_YAW 的最优值偏向偏大。
+     *
+     * 用 s_gyro_zf 直接写而不是走 ctrl_set_gyro_rate()：
+     * 后者在视觉帧上下文里调用，这里在 TIM7 250Hz 上下文，
+     * 走同一个静态变量有竞态风险。 */
+    s_gyro_zf  = wdeg;
+    s_gyro_z   = wdeg;
+    s_gyro_ok  = 1;
+    s_gyro_lost = 0;
 }
 
 /* 开关闭环模式。on=1 时用 base 当初始扰动（err 起点），
@@ -389,31 +453,63 @@ void ctrl_stop(void)
     interrupt_global_enable(primask);
 }
 
-/*
- * 分段增益: 按 |err| 在 KP_LO 和 KP_HI 之间线性插值
+/* 速度调度系数（2026-12-03）
  *
- * 直道小增益防抖, 弯道大增益保转向能力. 详见 ctrl.h 的说明.
- * 用线性过渡而不是硬切换, 避免 err 跨阈值时增益突跳引起一帧抖动.
+ * 差速转向车的横摆角速度 w 只取决于差速 turn，与巡航速度无关。
+ * 随速度变的是两件事：
+ *   1) 转弯半径 R = 轮距 * base / (2 * turn)
+ *      固定 turn，base 从 2800 提到 3200，R 直接大 14%。
+ *      直角按"半径 = 轨迹"设计，高速下这个半径就转不过来。
+ *   2) 像素误差的变化率 d(err)/dt 与车速成正比（同一段赛道跑得快，
+ *      误差积累快）。对定周期计算的控制器，等效增益随速度上升。
+ * 所以同一组 Kp/Kd 在高速 = 偏弱 + 相对更快变。
+ *
+ *   k = 1 + s * (VREF / cruise - 1)
+ *   cruise = VREF  -> k = 1，页面显示值就是实际生效值
+ *   cruise = 3200  -> k = 0.875（s=1.0, VREF=2800）
+ * s = KP_VSCALE <= 0 时直接返回 1，与旧版行为完全一致。
+ *
+ * 钳在 [0.4, 1.6]：调度只修正速度差那点增益，不该把 Kp 拉爆。
  */
+static float ctrl_kp_sched(void)
+{
+    float sc = tune_get(TUNE_KP_VSCALE);
+    float v  = ctrl_cruise;
+    float k;
+
+    if (sc <= 0.0f) { return 1.0f; }
+    if (v < 1.0f)   { v = 1.0f; }
+
+    k = 1.0f + sc * (tune_get(TUNE_VREF) / v - 1.0f);
+    if (k < 0.4f) { k = 0.4f; }
+    if (k > 1.6f) { k = 1.6f; }
+    return k;
+}
+
 static float ctrl_turn_kp(float err)
 {
     float a = (err < 0.0f) ? -err : err;
+    float kp;
 
-    /* 低增益区: 直道和微小修正 */
+    /* 先按 |err| 在 KP_LN / KP_CR 之间线性插值 */
     if(a <= CTRL_TURN_ERR_LO)
     {
-        return tune_get(TUNE_KP_LO);
+        kp = tune_get(TUNE_KP_LO);
     }
-    /* 高增益区: 大弯和直角弯 */
-    if(a >= CTRL_TURN_ERR_HI)
+    else if(a >= CTRL_TURN_ERR_HI)
     {
-        return tune_get(TUNE_KP_HI);
+        kp = tune_get(TUNE_KP_HI);
     }
-    /* 过渡区: 线性插值 */
-    return tune_get(TUNE_KP_LO)
-         + (tune_get(TUNE_KP_HI) - tune_get(TUNE_KP_LO))
-           * (a - CTRL_TURN_ERR_LO)
-           / (CTRL_TURN_ERR_HI - CTRL_TURN_ERR_LO);
+    else
+    {
+        kp = tune_get(TUNE_KP_LO)
+           + (tune_get(TUNE_KP_HI) - tune_get(TUNE_KP_LO))
+             * (a - CTRL_TURN_ERR_LO)
+             / (CTRL_TURN_ERR_HI - CTRL_TURN_ERR_LO);
+    }
+
+    /* 再按巡航速度缩放到当前速度下的等效增益 */
+    return kp * ctrl_kp_sched();
 }
 
 /*
@@ -442,6 +538,25 @@ void ctrl_tick(void)
     uint8 exit_profile;
     uint8 corner_profile = 0;
     uint8 corner_pct = ctrl_corner_pct;
+
+    /* 陀螺仪掉线保护（2026-12-03）
+     *
+     * 阻尼项用的是最近一次喂进来的角速度。如果 IMU 中途掉线
+     * （接触不良 / I2C 干扰），这个值会永远停在最后一帧，
+     * 车会莫名持续偏向一边。
+     *
+     * 视觉 45~50fps，ctrl_tick 250Hz。连续 25 拍（100ms）没收到
+     * 新数据就判定掉线，把输入清零；重新收到数据时 s_gyro_lost
+     * 归零，自动恢复。 */
+    if (s_gyro_ok) {
+        if (s_gyro_lost < 255) {
+            s_gyro_lost ++;
+        }
+        if (s_gyro_lost > CTRL_GYRO_LOST_TICKS) {
+            s_gyro_z  = 0.0f;
+            s_gyro_zf = 0.0f;
+        }
+    }
 
     //---- 0) 执行主循环送来的启动/停车请求 ----
     //放在状态机之前: 本拍请求启动, 本拍立刻开始算; 请求停车, 本拍直接
@@ -649,8 +764,10 @@ void ctrl_tick(void)
 
         /* 分段增益: 每帧按当前 err 重新设 KP.
          * 直道 err 小 -> KP 小不放大噪声; 弯道 err 大 -> KP 大保转向. */
-        PID_SetTuning(&ctrl_turn_pid, ctrl_turn_kp(fb),
-                      0.0f, 0.0f);
+        /* kp_now 同时给 PID 和前馈，保证两者同一标度 */
+        float kp_now = ctrl_turn_kp(fb);
+
+        PID_SetTuning(&ctrl_turn_pid, kp_now, 0.0f, 0.0f);
 
         //标准写法: target=0, feedback=err. 内部 e = -err.
         //err > 0 -> e < 0 -> turn < 0 -> left 慢 -> 右转
@@ -670,19 +787,99 @@ void ctrl_tick(void)
          *
          * 门控按 max(|err|,|d_err|)：回正穿越 12px 区时 |err| 小
          * 但 |d_err| 大，只看 |err| 会在最需要阻尼的时候把 Kd 关掉。 */
+        /* ---- 帧级微分阻尼：全工况生效（2026-12-03 去门控）----
+         *
+         * 原来按 max(|err|,|derr|) 做门控，|err| < 5px 时 Kd 输出 0。
+         * 后果是直线小偏差段完全没有阻尼，只有 P，回正慢且容易过冲。
+         *
+         * 现在去掉门控，直线上也吃 Kd。两条保护仍在：
+         *   1) CTRL_KD_DERR_MAX 在 ctrl_set_error 里已把 derr 钳到
+         *      ±25px，视觉跳线不会把 Kd 项打到天上去。
+         *   2) s_damp_enable 在环岛/出岛期间仍然整体关闭，
+         *      保证那两段的参数行为和以前完全一致。
+         *
+         * 若直线出现小幅抖动，先把 T=2（KD_CR）调小，而不是回退门控。
+         */
         if (s_damp_enable) {
-            float a_err = fabsf(fb);
-            float b_err = fabsf(dfb);
-            float g_err = (a_err > b_err) ? a_err : b_err;
-            float w = 0.0f;
-            if (g_err >= CTRL_KD_GATE_HI) {
-                w = 1.0f;
-            } else if (g_err > CTRL_KD_GATE_LO) {
-                w = (g_err - CTRL_KD_GATE_LO) / (CTRL_KD_GATE_HI - CTRL_KD_GATE_LO);
+            turn -= tune_get(TUNE_KD_CORNER) * ctrl_kp_sched() * dfb;
+        }
+
+        /* ---- 陀螺仪角速度阻尼（2026-12-03）----
+         *
+         * 治"转过头"。视觉 err 回落有延迟，等看到时车已经转超了；
+         * 陀螺仪角速度零延迟，转够的瞬间就给反向力矩。
+         *
+         * 放在 KD 之后：两者都是阻尼，但来源不同
+         *   KD_CR  ：视觉 err 的帧间差分（有延迟、被 ±25 钳位）
+         *   KD_YAW ：陀螺仪直接测的角速度（零延迟、无钳位）
+         *
+         * 环岛/出岛期间一并关闭，和 KD_CR 保持一致。
+         * KD_YAW=0 时整段不执行，行为和旧版完全一致。 */
+        if (s_damp_enable && s_gyro_ok) {
+            float ky = tune_get(TUNE_KD_YAW);
+
+            if (ky != 0.0f) {
+                turn -= ky * s_gyro_zf;
             }
-            if (w > 0.0f) {
-                turn -= tune_get(TUNE_KD_CORNER) * w * dfb;
+        }
+
+        /* ---- 前馈叠加（2026-12-03）----
+         *
+         * 三路前馈互斥，按 FF_KAP 二选一：
+         *   FF_KAP = 0  -> 老结构：SLOPE + BIAS（2800 跑通的，可回退）
+         *   FF_KAP > 0  -> 只走曲率，SLOPE 和 BIAS 自动失效
+         *
+         * 为什么互斥：SLOPE 与 Kd 抢同一个工作（都在处理航向），
+         * BIAS 与曲率抢同一个工作（都在处理弯道）。三笔同时叠加，
+         * 过弯一起上、回正一起撤，调一个动全身。曲率是唯一量纲
+         * 正确、且缓弯自动变小的那一路，所以升级路径是
+         * SLOPE/BIAS -> 曲率。
+         *
+         * 单位：曲率(px/row^2) 先乘 0.5*L^2 换成"前瞻 L 行处的
+         * 横向偏移 px"，再乘 Kp - 这样不需要为曲率单独标定增益。
+         *
+         * 速度依赖由 kp_eff 承担：差速车的需求差速与车速成正比，
+         * 而 kp_eff = Kp*(VREF/v) 正好是 1/v 标度，前馈与反馈同步。
+         *
+         * 符号（与 err 一致：正 = 偏右 -> 右打 -> turn 为负）。
+         */
+        {
+            float kp_eff = kp_now;                  /* 已含速度调度 */
+            float ff_kap = tune_get(TUNE_FF_KAPPA);
+
+            if (ff_kap > 0.0f) {
+                float L = (float)CTRL_FF_ROW_PROBE;
+                float a = fabsf(s_ff_curv);
+                float g = 0.0f;
+
+                /* 直道关断门控（2026-12-03）
+                 *
+                 * 直线上三点二阶差分理论上恒为 0，但像素量化/二值化
+                 * 噪声经过二阶差分会被放大约 2.4 倍，再乘 Kp*0.5*L^2
+                 * 后，直线段能凭空产生上百 RPM 的假推力。
+                 *
+                 * 所以按曲率幅值门控：
+                 *   |kappa| <= LO  直线，完全不输出，交给 PID
+                 *   |kappa| >= HI  真弯道，全量输出
+                 *   中间线性过渡，避免硬切换抖动
+                 *
+                 * 阈值来自噪声量级估算（span=14 时 sigma_kappa
+                 * 约 0.007~0.014），LO 取 0.010 可挡掉绝大部分噪声，
+                 * 急弯 kappa 在 0.03 以上，仍能全量触发。 */
+                if (a >= CTRL_FF_CURV_HI) {
+                    g = 1.0f;
+                } else if (a > CTRL_FF_CURV_LO) {
+                    g = (a - CTRL_FF_CURV_LO) /
+                        (CTRL_FF_CURV_HI - CTRL_FF_CURV_LO);
+                }
+
+                s_ff_out = -(ff_kap * 0.5f * L * L * s_ff_curv * kp_eff * g);
+            } else {
+                s_ff_out = -(kp_eff * tune_get(TUNE_SLOPE_W) * s_ff_slope
+                           + kp_eff * tune_get(TUNE_CORNER_BIAS) * s_ff_corner);
             }
+
+            turn += s_ff_out;
         }
 
         /* ---- 内轮保底：base 至少等于 |turn| ----
@@ -780,6 +977,13 @@ float ctrl_get_error(void)
     if(s_sim_on) return s_sim_err;
     if(s_err_override_on) return s_err_override;
     return ctrl_err;
+}
+
+// 取 Kd 实际吃到的微分输入（已钳位 +/-CTRL_KD_DERR_MAX）
+// 调 KD 时直接看遥测这一列，不用从 err 逐帧反推。
+float ctrl_get_derr(void)
+{
+    return s_ctrl_derr;
 }
 
 float ctrl_get_turn(void)

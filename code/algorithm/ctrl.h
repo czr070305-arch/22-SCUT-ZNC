@@ -101,7 +101,7 @@
  * |err| < ERR_LO   全用 KP_LN
  * |err| > ERR_HI   全用 KP_CR
  * 中间线性插值。这两个值是"结构参数"，不在屏上调。 */
-#define CTRL_TURN_ERR_LO        (12.0f)
+#define CTRL_TURN_ERR_LO        (8.0f)
 #define CTRL_TURN_ERR_HI        (60.0f)
 /* ---- 大误差帧级微分阻尼（TRACK 页 KD_CR）----
  *
@@ -201,6 +201,66 @@ void ctrl_init(void);
  *   参数 valid: 1=本帧视觉可信, 0=不可信(丢线/置信度低)
  */
 void ctrl_set_error(float err, uint8 valid);
+
+/* ---- 前馈通道（2026-12-03，与 err 解耦）----
+ *
+ * 原来近处斜率和折角偏置都在 vision_track.c 里直接 err += ...，
+ * 二者与位置误差共用同一个 Kp 和 ERR_LP 低通，量纲不同、无法单独调、
+ * 也无法单独做速度调度。现在拆成独立入口：
+ *
+ *   slope  近处中心线斜率（px/row，已过 gate），turn += SLOPE_W * slope
+ *          正值 = 线往右延伸 = 车头偏左 = 需要右打方向
+ *   corner 折角方向 -1/0/+1，turn += BIAS * corner
+ *
+ * 两者都只是"写入"，下一次 ctrl_tick 生效。Vision 不再往 err 里塞。
+ */
+/* 曲率前馈的等效探针距离（行）。kappa 乘 0.5*L^2 换成
+ * "前瞻 L 行处的横向偏移 px"，只影响 FF_KAP 的标度。 */
+#define CTRL_FF_ROW_PROBE       (30)
+
+/* 曲率前馈的直道关断门控（单位 px/row^2，与 g_steer_curv 同量纲）
+ *
+ * 直线段二阶差分理论上恒为 0，但像素量化噪声会被放大，
+ * 不加门控会在直道上产生假推力。低于 LO 完全不输出，
+ * 高于 HI 全量输出，中间线性过渡避免硬切换。
+ *
+ * span=14 时噪声的 sigma 约 0.007~0.014（像素量化 0.5px 传导），
+ * 急弯曲率实测在 0.03 以上，所以 LO=0.010 挡噪声、HI=0.020 全量放行。
+ */
+#define CTRL_FF_CURV_LO         (0.010f)
+#define CTRL_FF_CURV_HI         (0.020f)
+
+void ctrl_set_feedforward(float slope, float corner, float curv);
+
+/* 当前生效的前馈分量（RPM），遥测/调试用 */
+float ctrl_get_ff(void);
+
+/* ---- 陀螺仪角速度阻尼（2026-12-03）----
+ *
+ * 视觉反馈有 20~60ms 延迟，等 err 回落时车往往已经转过头。
+ * 陀螺仪测的角速度是零延迟的，可以在"转够了"的瞬间立刻收力。
+ *
+ * 和 KD_CR 的区别：
+ *   KD_CR 用 err 的帧间差分，间接反映角速度，有延迟且被 ±25 钳位
+ *   这里直接用陀螺仪的 z 轴角速度，零延迟、无钳位
+ *
+ * 单位：dps（度/秒）。直角时车身角速度约 200~400 dps。
+ * 量级：KD_YAW=1.0 时，300dps 产生 300 RPM 的阻尼。
+ *
+ * 符号：取决于 IMU 安装方向，可能是反的。填负数即可。
+ *       先在小角度试，符号反了会变成正反馈（车会越摆越大）。
+ */
+/* 陀螺仪阻尼的输入低通系数（0~1）
+ * 45fps 视觉 + 3200RPM 时原始 gyro 噪声约 ±5dps。
+ * 0.35 对应约 1 帧（20ms）时间常数，比视觉的 2~3 帧快。 */
+#define CTRL_GYRO_LP_ALPHA      (0.35f)
+
+/* 陀螺仪掉线判定：连续多少拍没收到新数据就清零输入。
+ * ctrl_tick 250Hz，25 拍 = 100ms，视觉 45fps 的 4~5 帧。 */
+#define CTRL_GYRO_LOST_TICKS    (25)
+
+void  ctrl_set_gyro_rate(float dps_z);   /* 由 task_track 每帧喂入 */
+float ctrl_get_gyro_rate(void);          /* 当前滤波后的值，遥测用 */
 
 /* 阻尼开关（只影响 TRACK 页 通过 KD_CR 这条通道，
  * 不影响战位器时的正常循线）
@@ -302,5 +362,9 @@ float ctrl_get_turn(void);
 
 //最近一次喂进来的 err (调试用)
 float ctrl_get_error(void);
+
+//最近一次 ctrl_set_error 算出的 err 微分（Kd 的输入）
+//已过 CTRL_KD_DERR_MAX 钳位，用于遥测直接观察 Kd 项。
+float ctrl_get_derr(void);
 
 #endif

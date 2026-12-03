@@ -34,8 +34,10 @@
 ********************************************************************************************************************/
 #include "zf_common_headfile.h"
 #include "hw_led.h"
+#include "hw_imu.h"
 #include "app_menu.h"
 #include "vision/vision.h"
+
 
 
 int main (void)
@@ -43,6 +45,7 @@ int main (void)
     clock_init(SYSTEM_CLOCK_120M);      // 初始化芯片时钟 工作频率为 120MHz
     debug_init();                       // 初始化调试串口
                  
+    hw_imu_init();                      // 陀螺仪初始化                 
     app_menu_init();                    // 初始化外设，并画出主菜单
 
     while(1)
@@ -52,5 +55,7 @@ int main (void)
         /* 视觉任务: 内部判断有没有新帧, 没帧立刻返回, 不会拖慢控制。
          * 放在 app_menu_run() 之后: 菜单负责按键/UI, 视觉只补图像处理。 */
         vision_task();
+
+        hw_imu_update();
     }
 }

@@ -32,7 +32,7 @@ except ImportError:
 
 COLS = ['tgtL', 'tgtR', 'actL', 'actR', 'outL', 'outR',
         'err', 'turn', 'spd', 'state', 'cdir', 'cruise',
-        'isle', 'fork', 'mode', 'serr']
+        'isle', 'fork', 'mode', 'dfb']
 
 IX = {n: i for i, n in enumerate(COLS)}
 
@@ -239,6 +239,122 @@ def report(rows):
             print('        看上面那些没转的 err峰：')
             print('          err < 25  -> 视觉没认出直角，调 BIAS/CORNER 参数')
             print('          err > 25  -> 认出来了但转不动，查限幅/速度')
+
+    # ---- 回正质量 / err 跳变 ----
+    #
+    # 上一版判据只看 |turn|>200 就报"有转向"，从不检查 err 有没有
+    # 真的收敛。实测出现过 turn 打了 2600 却来回摆 3 次的情况。
+    #
+    # 这里用两个独立指标把"参数问题"和"视觉跳变问题"分开：
+    #   跳变：单帧 |dErr| 超过物理可能（40ms 内横移 40px 不可能）
+    #   振荡：转弯后 err 二次越界、反向过冲
+    print()
+    print('  [回正质量] 转弯后 err 是否真的收敛（不只看到打出 turn）')
+    print('    %-4s %-7s %8s %8s %8s %7s %s'
+          % ('#', '时间', '转完耗时', '过冲/px', '二次越界', '跳变', '判断'))
+    print('    ' + '-' * 66)
+
+    mv = [r for r in rows if _moving(r)]
+
+    # --- 全局跳变统计：单帧 err 变化超过物理可能 ---
+    # 40ms 一帧，车横向速度最多约 1.5 m/s；在 188px 视场、约 0.5m
+    # 的覆盖范围内，一帧最多移动 15~20px。门限取 25px。
+    JITTER_PX = 25.0
+    jit_all = []
+    for a, b in zip(mv, mv[1:]):
+        if b[0] - a[0] > 0.12:
+            continue                      # 隔太久不算相邻帧
+        d = b[1 + IX['err']] / 10.0 - a[1 + IX['err']] / 10.0
+        if abs(d) >= JITTER_PX:
+            jit_all.append((b[0], a[1 + IX['err']] / 10.0,
+                            b[1 + IX['err']] / 10.0, d))
+
+    n_jit = len(jit_all)
+    if n_jit:
+        big = sorted(jit_all, key=lambda z: -abs(z[3]))[:5]
+        print('    [!] 检测到 %d 次单帧 err 跳变（>=%.0fpx）：'
+              % (n_jit, JITTER_PX))
+        for t, e0, e1, d in big:
+            print('        t=%5.2fs  err %6.1f -> %6.1f   (d=%+.1f)'
+                  % (t, e0, e1, d))
+        print('        这是视觉前瞻点在两条候选线之间跳，不是车真的动了。')
+        print('        KP/KD 会忠实地把它放大成转向动作，先治跳变再调参。')
+    else:
+        print('    单帧 err 跳变：无（>=%.0fpx 的都没出现）' % JITTER_PX)
+
+    # --- 每个直角之后 1.5s 的回正质量 ---
+    if segs:
+        n_osc = 0
+        for k, (v, st, du, cnt) in enumerate(segs, 1):
+            tend = st + du
+            win = [r for r in mv if tend <= r[0] <= tend + 1.5]
+            if len(win) < 4:
+                print('    %-4d %-7.2f %8s %8s %8s %7s %s'
+                      % (k, st, '-', '-', '-', '-', '转弯后数据不足'))
+                continue
+
+            es = [r[1 + IX['err']] / 10.0 for r in win]
+
+            # 转完耗时：从窗口起，|err| 第一次稳定 <= 15 的时刻
+            settle = None
+            for j in range(len(es)):
+                if abs(es[j]) <= 15.0 and all(abs(x) <= 20.0 for x in es[j:j + 3]):
+                    settle = win[j][0] - tend
+                    break
+
+            # 反向过冲：第一次穿过 0 之后的最大反向值
+            back = 0.0
+            crossed = False
+            s0 = 1 if es[0] >= 0 else -1
+            for e in es:
+                if (e >= 0) != (s0 > 0):
+                    crossed = True
+                if crossed and abs(e) > abs(back):
+                    back = e
+
+            # 二次越界：err 回到 15 以内之后又超过 25
+            n_back = 0
+            was_in = False
+            for e in es:
+                if abs(e) <= 15.0:
+                    was_in = True
+                elif was_in and abs(e) > 25.0:
+                    n_back += 1
+                    was_in = False
+
+            # 窗口内的跳变次数
+            n_j = sum(1 for t, _, _, _ in jit_all if tend <= t <= tend + 1.5)
+
+            if n_j > 0 and n_back > 0:
+                verdict = '跳变+振荡，先治跳变'
+            elif n_j > 0:
+                verdict = '有跳变'
+            elif abs(back) > 25.0:
+                verdict = '反向过冲过大 -> 加 KD'
+            elif settle is None or settle > 0.8:
+                verdict = '回正慢 -> 加 KP_CR'
+            elif n_back > 0:
+                verdict = '二次越界 -> 加 KD'
+            else:
+                verdict = '干净'
+
+            if n_back or n_j:
+                n_osc += 1
+
+            print('    %-4d %-7.2f %8s %8.0f %8d %7d %s'
+                  % (k, st,
+                     ('%.2fs' % settle) if settle is not None else '>1.5s',
+                     back, n_back, n_j, verdict))
+
+        print()
+        if n_jit:
+            print('    结论：跳变 %d 次，优先处理视觉。' % n_jit)
+            print('          临时验证：T=4,30 缩短前瞻，看跳变是否消失。')
+        elif n_osc:
+            print('    结论：无跳变但有 %d 个直角回正不干净，是增益问题。' % n_osc)
+            print('          反向过冲 -> T=2 加 KD；回正慢 -> T=1 加 KP_CR。')
+        else:
+            print('    结论：所有直角回正干净，转弯和回正都没问题。')
 
     # ---- 速度 ----
     spd = [r[1 + IX['spd']] for r in rows]

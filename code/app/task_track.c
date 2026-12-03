@@ -7,6 +7,8 @@
 #include "task_vofa.h"
 
 #include "vision/vision.h"
+#include "hardware/hw_imu.h"
+#include "hardware/hw_led.h"
 
 /* ==========================================================================
  * 本文件是 视觉 <-> 控制 的适配层
@@ -570,6 +572,46 @@ void task_track_run(void)
      * 验证: 把 KD_CR 调到 200 奔环岛，若入岛/出岛行为完全不变就说明屏蔽生效。 */
     ctrl_set_damp_mask((uint8)((g_island_on || g_exit_active) ? 0 : 1));
     ctrl_set_error(track_vision_err(), track_is_valid());
+
+    /* 前馈通道（2026-12-03）。和 err 分开送，不再混在一起。
+     * 丢线时 ctrl 内部不消费，但视觉层已把两者清零，这里照传。 */
+    ctrl_set_feedforward(g_steer_slope, g_steer_corner, g_steer_curv);
+
+    /* ---- 直角调试指示 LED（临时插桩，定位完可删）----
+     * LED5(D1)  : g_corner_dir 非零 = 视觉判定到折角（含 CFG_CORNER_HOLD 记忆帧）
+     * LED6(A15) : |err| > 25px  = 线确实偏了
+     * LED7(A12) : |turn| > 1500 = 控制层在打方向
+     * 只读状态，不参与任何计算。 */
+    {
+        float led_e = track_vision_err();
+        float led_t = ctrl_get_turn();
+
+        if (g_corner_dir != 0)      { led_on(LED5_PIN);  } else { led_off(LED5_PIN);  }
+        if (fabsf(led_e) > 25.0f)   { led_on(LED6_PIN);  } else { led_off(LED6_PIN);  }
+        if (fabsf(led_t) > 1500.0f) { led_on(LED7_PIN);  } else { led_off(LED7_PIN);  }
+    }
+
+    /* 陀螺仪角速度（2026-12-03），用于过冲阻尼。
+     *
+     * 取原始 gyro 的 Z 轴而不是融合后的 yaw：
+     *   yaw 经过 Mahony 融合，有 20~40ms 的相位滞后；
+     *   而过冲本身就是因为"反馈来晚了"，再用有延迟的信号去治，
+     *   等于用病症去治病症。原始 gyro 零延迟。
+     *
+     * 换算：IMU_GYRO_SENS_DPS = 16.4 LSB/(deg/s)
+     * 轴：IMU_MOUNT_FLIP=1（绕 X 转 180°），Z 轴方向已由
+     *     imu_apply_mount() 统一，这里直接用 gyro[2]。
+     *
+     * IMU 不在线时喂 0，ctrl 内部 s_gyro_ok 保持为 0，整段不执行，
+     * 行为和没有陀螺仪时完全一致。 */
+    {
+        imu_raw_struct raw;
+
+        /* 注意返回值：hw_imu_get_raw 成功返回 0，失败返回 1 */
+        if (hw_imu_get_raw(&raw) == 0) {
+            ctrl_set_gyro_rate((float)raw.gyro[2] / IMU_GYRO_SENS_DPS);
+        }
+    }
 
     //---- 控制节拍 ----
     //ctrl_tick() 已移入 TIM7 中断, 和速度环严格同一拍(见 isr.c).

@@ -91,6 +91,16 @@ extern int   g_corner_far_x;                        /* 折角远端 x（前瞻就指它） 
 extern int   g_look_x;                              /* 本帧前瞻点 */
 extern int   g_look_y;
 extern float g_steer_err;                           /* 转向误差（像素当量） */
+/* 2026-12-03 前馈解耦：把"航向"和"位置"分开暴露给控制层。
+ * 原来 near_slope 算出来直接 err += slope*W 混进去，再乘 Kp——
+ * 等于用同一个增益同时管位置误差和航向误差，量纲不同、调度不同，
+ * 没法单独调。现在分出两路，由 ctrl.c 分别乘增益、分别做速度调度。 */
+extern float g_steer_slope;                          /* 近处中心线斜率 (px/row)，反映 h误差 */
+extern float g_steer_corner;                         /* 角点推力 (px)，触发时非 0 */
+/* 角点曲率代理（2026-12-03）。单位 px/row^2，三点二阶差分，
+ * 与车头偏角无关：直线即使车头斜着走，二阶差分也是 0。
+ * 正值 = 赛道在前方向右弯 → 需要右打方向。 */
+extern float g_steer_curv;
 extern int   g_lost;                                /* 丢线标志 */
 extern int   g_lost_cnt;                            /* 连续丢线帧数 */
 

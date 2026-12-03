@@ -10,6 +10,7 @@
 #include "task_capture.h"
 #include "task_track.h"
 #include "task_vofa.h"
+#include "task_imu.h"
 #include "algorithm/chassis.h"
 #include "algorithm/ctrl.h"
 
@@ -72,6 +73,7 @@ static const menu_item_struct menu_main_items[] =
 static const menu_item_struct menu_task_items[] =
 {
     {"MOTOR TEST",  PAGE_TASK_MOTOR},
+    {"IMU TEST",    PAGE_TASK_IMU},
     {"RAW CAM",     PAGE_TASK_RAW},
     {"CAPTURE",     PAGE_TASK_CAPTURE},
     {"TRACK",       PAGE_TASK_TRACK},
@@ -96,6 +98,7 @@ typedef struct
 static const page_ops_struct task_page_ops[] =
 {
     {PAGE_TASK_MOTOR,   task_motor_show,   task_motor_key,   task_motor_run,   task_motor_leave,   1, PAGE_TASK},
+    {PAGE_TASK_IMU,     task_imu_show,     task_imu_key,     task_imu_run,     task_imu_leave,     1, PAGE_TASK},
     {PAGE_TASK_RAW,     task_raw_show,     task_raw_key,     task_raw_run,     task_raw_leave,     1, PAGE_TASK},
     {PAGE_TASK_CAPTURE, task_capture_show, task_capture_key, task_capture_run, task_capture_leave, 1, PAGE_TASK},
     {PAGE_TASK_TRACK,   task_track_show,   task_track_key,   task_track_run,   task_track_leave,   1, PAGE_TASK},
@@ -344,6 +347,7 @@ static void menu_keycut(key_id_enum id)
 
         //任务页: 左键退出, 其余交给任务自己的处理函数
         case PAGE_TASK_MOTOR:
+        case PAGE_TASK_IMU:
         case PAGE_TASK_CAPTURE:
         case PAGE_TASK_RAW:
         case PAGE_TASK_TRACK:

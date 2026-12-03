@@ -12,7 +12,17 @@
  *   KP_LN 140->300  KP_CR 350->250  KD_CR 0->40  TMAX 2200->3000
  * MAGIC 换掉，让片上存的旧参数自动失效，上电走 tune_load_factory()。
  * 不换的话 flash_param_load 会读到旧值，新默认值永远不生效。 */
-#define FLASH_PARAM_MAGIC       (0x54554E4B)    //ASCII "TUNK", 第七版(加超转)
+/* 2026-12-03: TUNE_COUNT 11->13（加 KP_VSC / VREF 速度调度）。
+ * 同时换 MAGIC：旧片上布局只有 11 个 tune 槽，按新长度读会
+ * 把 SLOT 后面 Flash 的擦除态(0xFFFFFFFF)当成参数 → KP_VSC/VREF
+ * 变成天文数字，KP 直接被调度打爆。换 MAGIC 让旧数据自动作废，
+ * 回落到 tune.c 的出厂值。 */
+#define FLASH_PARAM_MAGIC       (0x54554E50)    /* ASCII "TUNP" 2026-12-03 验证基线 30/35/KD30/BIAS13 写入 tune.c，旧参数作废 */
+/* 2026-12-03: 换代让片上参数作废。新版默认 KP_LN=40 KP_CR=45 KD=0
+ * （架空扫描结果），FF_KAP 保留 200。 */
+/* 2026-12-03: 前馈三项（BIAS/SLOPE/FF_KAP）默认改为 0、调度默认关闭，
+ * 换 MAGIC 让片上旧参数作废，烧录后一定是纯 KP+KD 基线。 */
+/* 2026-12-03: TUNE_COUNT 13->14（加 FF_KAP 曲率前馈），再换 MAGIC */
 // 2026-11-30: TUNE_COUNT 9->10 (新增 KD_CR), 旧数据长度不再匹配
 // 2026-11-24: 换无畸变镜头，旧 Flash 里的转向参数(KP_LN=110/KP_CR=200)
 // 是按鱼眼镜头调的，不再适用。改 MAGIC 让旧数据自动失效，

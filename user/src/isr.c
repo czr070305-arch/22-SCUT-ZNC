@@ -34,6 +34,7 @@
 ********************************************************************************************************************/
 #include "algorithm/chassis.h"
 #include "algorithm/ctrl.h"
+#include "hardware/hw_imu.h"
 
 #include "zf_common_headfile.h"
 void NMI_Handler(void)       __attribute__((interrupt()));
@@ -357,6 +358,8 @@ void TIM6_IRQHandler(void)
     if(TIM_GetITStatus(TIM6, TIM_IT_Update) != RESET)
     {
        TIM_ClearITPendingBit(TIM6, TIM_IT_Update );
+
+       imu_tick_inc();
     }
 }
 

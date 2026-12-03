@@ -115,7 +115,10 @@ static uint16 vofa_build_frame(void)
      *   v[15] 闭环时的虚拟 err x10（开环/视觉时无意义）
      * 稳定后删掉这两通道。 */
     v[14] = ctrl_sim_active() ? 2 : (ctrl_err_override_active() ? 1 : 0);
-    v[15] = (int32)(ctrl_sim_err() * 10.0f);
+    /* 2026-12-02 改：v[15] 原为 serr（闭环仿真注入，实车恒 0），
+     * 现改为 dfb（Kd 实际吃到的微分输入，已过 ±25 钳位），
+     * 调 KD 看这一列就行。x10 保留一位小数。 */
+    v[15] = (int32)(ctrl_get_derr() * 10.0f);
 
     for(i = 0; i < 16; i ++)
     {

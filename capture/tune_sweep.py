@@ -30,7 +30,7 @@ except ImportError:
 # 遥测通道名，和 task_vofa.c 的 vofa_build_frame 顺序一致
 COLS = ['tgtL', 'tgtR', 'actL', 'actR', 'outL', 'outR',
         'err', 'turn', 'spd', 'state', 'cdir', 'cruise',
-        'isle', 'fork', 'mode', 'serr']
+        'isle', 'fork', 'mode', 'dfb']
 
 NCH = 16
 IDX_ERR = 6
@@ -39,6 +39,7 @@ IDX_MODE = 14
 
 # tune.h 索引
 T_KP_LN, T_KP_CR, T_KD, T_TMAX, T_SPEED = 0, 1, 2, 6, 8
+T_FF_KAP, T_KD_YAW = 13, 14      # 2026-12-03 新增
 
 # 阶跃幅值：直线用小值、直角用大值（图集实测直角 |err| 中位数 70.9）
 STEP_SMALL = 10.0
@@ -49,10 +50,12 @@ STEP_BIG = 70.0
 # 注意 Speed=3500 需要 ctrl.h 的 CTRL_CRUISE_MAX 已放宽到 4000，
 # 否则 ctrl_set_cruise() 会静默钳到 3000，扫出来的数据全是 3000 的
 TMAX_BASE = 3200
-SPEED_BASE = 3500
+SPEED_BASE = 3200
 KP_LN_BASE = 300     # 存储值 300 = 显示/实际 30.0
-KP_CR_BASE = 350     # 存储值 350 = 显示/实际 35.0（9档扫参结果）
-KD_BASE = 40         # 存储值 40  = 实际 40
+KP_CR_BASE = 300     # 存储值 300 = 显示/实际 30.0（2026-12-02 与固件对齐）
+KD_BASE = 10         # 存储值 10  = 实际 10（2026-12-02 与固件 tune.c 对齐）
+FF_KAP_BASE         = 200        # 存储值 200 = 实际 2.00
+KD_YAW_BASE         = 0          # 存储值 0   = 关闭
 
 # 外轮可达上限：用户 MOTOR TEST 实测 5000 RPM @ 60% 占空比，
 # 外推满量程约 8300。电机不是瓶颈，前面按 4300 算的"外轮损失"全部作废。
@@ -340,7 +343,8 @@ def main():
     ap.add_argument('-p', '--port', required=True)
     ap.add_argument('-b', '--baud', type=int, default=115200)
     ap.add_argument('--stage', default='coarse',
-                    choices=['coarse', 'lowcr', 'hikp', 'kp', 'kd', 'fine', 'ln', 'cr', 'sub', 'final'],
+                    choices=['coarse', 'lowcr', 'hikp', 'kp', 'kd', 'fine', 'ln', 'cr',
+                             'sub', 'final', 'yaw', 'ff', 'combo'],
                     help='粗网格 / 只扫 KP / 只扫 KD / 细网格')
     ap.add_argument('--secs', type=float, default=1.6, help='每次采集时长')
     ap.add_argument('--reps', type=int, default=1,
@@ -353,6 +357,16 @@ def main():
                     help='巡航速度 RPM（默认 %g）。改了 Speed 一定要同步传这个，'
                          '否则脚本会把片上速度改回默认值' % SPEED_BASE)
     ap.add_argument('--yes', action='store_true', help='跳过 5 秒倒计时')
+    ap.add_argument('--base-ln', type=int, default=None,
+                    help='覆盖 KP_LN 基线（存储值），用于交叉验证')
+    ap.add_argument('--base-cr', type=int, default=None,
+                    help='覆盖 KP_CR 基线（存储值）')
+    ap.add_argument('--base-kd', type=int, default=None,
+                    help='覆盖 KD 基线')
+    ap.add_argument('--base-ff', type=int, default=None,
+                    help='覆盖 FF_KAP 基线（存储值，200 = 2.00）')
+    ap.add_argument('--base-yaw', type=int, default=None,
+                    help='覆盖 KD_YAW 基线（存储值，200 = 2.00）')
     ap.add_argument('--verbose', action='store_true', help='打印直线原始曲线前 14 帧')
     ap.add_argument('-o', '--outdir', default='capture/logs',
                     help='原始遥测 CSV 输出目录；给空串则不落盘')
@@ -367,6 +381,15 @@ def main():
             print('  %d ...' % i, end='\r', flush=True)
             time.sleep(1)
         print(' ' * 12)
+
+    # 允许命令行覆盖基线，便于验证组合（每次扫完其他参数会被重置，
+    # 不加这个就没法在"KP_LN=40 的语境下"去扫 KD）
+    global KP_LN_BASE, KP_CR_BASE, KD_BASE, FF_KAP_BASE, KD_YAW_BASE
+    if a.base_ln  is not None: KP_LN_BASE  = a.base_ln
+    if a.base_cr  is not None: KP_CR_BASE  = a.base_cr
+    if a.base_kd  is not None: KD_BASE     = a.base_kd
+    if a.base_ff  is not None: FF_KAP_BASE = a.base_ff
+    if a.base_yaw is not None: KD_YAW_BASE = a.base_yaw
 
     try:
         lk = Link(a.port, a.baud, a.outdir)
@@ -385,7 +408,30 @@ def main():
         lk.send_cmd('T=%d,0' % T_KD)          # 先清 KD，每组组合里会再写
         print('已设 TMAX=%d  Speed=%d  KD=0' % (TMAX_BASE, int(a.speed)))
 
-        if a.stage == 'coarse':
+        # FF_KAP / KD_YAW 是新增维度。默认沿用基线（等于不扫），
+        # 只有 yaw / ff 两个 stage 会覆盖它们。
+        ff_kaps = [FF_KAP_BASE]
+        kd_yaws = [KD_YAW_BASE]
+
+        if a.stage == 'yaw':
+            # 只扫 KD_YAW，其余固定当前基线
+            kp_lns  = [KP_LN_BASE]
+            kp_crs  = [KP_CR_BASE]
+            kds     = [KD_BASE]
+            kd_yaws = [0, 50, 100, 150, 200, 300, 400]
+        elif a.stage == 'ff':
+            # 只扫 FF_KAP
+            kp_lns  = [KP_LN_BASE]
+            kp_crs  = [KP_CR_BASE]
+            kds     = [KD_BASE]
+            ff_kaps = [0, 100, 200, 300, 400]
+        elif a.stage == 'combo':
+            # KP_CR × KD_YAW 二维，KD_CR 归零让陀螺仪独占阻尼
+            kp_lns  = [KP_LN_BASE]
+            kp_crs  = [300, 350, 400, 450]
+            kds     = [0]
+            kd_yaws = [0, 100, 200, 300]
+        elif a.stage == 'coarse':
             kp_lns = [10, 25, 50, 100]
             kp_crs = [100, 200, 350, 500]
             kds = [0]
@@ -435,7 +481,7 @@ def main():
             kp_crs = [200, 350, 500]
             kds = [0, 20, 40]
 
-        combos = list(itertools.product(kp_lns, kp_crs, kds))
+        combos = list(itertools.product(kp_lns, kp_crs, kds, ff_kaps, kd_yaws))
         reps = a.reps if a.reps > 0 else 1
         print()
         print('共 %d 组 × %d 次重复，预计 %d 秒'
@@ -444,21 +490,23 @@ def main():
         print()
 
         results = []
-        hdr = ('  %-3s %7s %7s %5s | %-30s | %-30s | %8s | %s' % (
-            '#', 'KP_LN', 'KP_CR', 'KD', '直线 S=10', '直角 S=70',
+        hdr = ('  %-3s %5s %5s %3s %4s %4s | %-26s | %-26s | %7s | %s' % (
+            '#', 'KP_LN', 'KP_CR', 'KD', 'FF', 'YAW', '直线 S=10', '直角 S=70',
             '总分', '外轮'))
         print(hdr)
         print('  ' + '-' * (len(hdr) - 2))
 
-        for i, (kl, kc, kd) in enumerate(combos, 1):
+        for i, (kl, kc, kd, kf, ky) in enumerate(combos, 1):
             lk.send_cmd('T=%d,%d' % (T_KP_LN, kl))
             lk.send_cmd('T=%d,%d' % (T_KP_CR, kc))
             lk.send_cmd('T=%d,%d' % (T_KD, kd))
+            lk.send_cmd('T=%d,%d' % (T_FF_KAP, kf))
+            lk.send_cmd('T=%d,%d' % (T_KD_YAW, ky))
 
             mss, mcs = [], []
             raw_s = []
             for rep in range(reps):
-                tag = 'n%02d_r%d_kl%d_kc%d_kd%d' % (i, rep, kl, kc, kd)
+                tag = 'n%02d_r%d_kl%d_kc%d_kd%d_kf%d_ky%d' % (i, rep, kl, kc, kd, kf, ky)
                 rs = lk.capture('S=%g' % a.step_small, a.secs,
                                 tag=tag + '_sm')
                 if rep == 0:
@@ -472,16 +520,16 @@ def main():
             mc = average_metrics(mcs)
             sc = 0.5 * score(ms, False) + 0.5 * score(mc, True)
             note = outer_note(kl / 10.0, kc / 10.0, a.speed, TMAX_BASE)
-            results.append(dict(kl=kl, kc=kc, kd=kd,
+            results.append(dict(kl=kl, kc=kc, kd=kd, kf=kf, ky=ky,
                                 ms=ms, mc=mc, sc=sc, note=note))
 
             extra = ''
             if reps > 1 and mc:
                 # 重复之间的离散度：比标准差还小就说明差别是噪声
                 extra = '  ±%.3fs/±%.1f%%' % (mc['settle_sd'], mc['over_sd'])
-            print('  %-3d %7g %7g %5g | %-30s | %-30s | %8.1f | %s%s'
-                  % (i, kl / 10.0, kc / 10.0, kd, show(ms), show(mc),
-                     sc, note, extra))
+            print('  %-3d %5g %5g %3g %4g %4g | %-26s | %-26s | %7.1f | %s%s'
+                  % (i, kl / 10.0, kc / 10.0, kd, kf / 100.0, ky / 100.0,
+                     show(ms), show(mc), sc, note, extra))
             if a.verbose and raw_s:
                 print('       直线原始: ' + ' '.join('%.1f' % e for _, e in raw_s[:14]))
 
@@ -496,32 +544,38 @@ def main():
         print('=' * 66)
         print('  排名（前 6）')
         print('=' * 66)
-        print('  %-4s %8s %8s %6s %9s %9s %9s' %
-              ('#', 'KP_LN', 'KP_CR', 'KD', '直/稳定', '弯/稳定', '总分'))
+        print('  %-4s %6s %6s %4s %6s %6s %8s %8s %8s' %
+              ('#', 'KP_LN', 'KP_CR', 'KD', 'FF', 'YAW',
+               '直/稳定', '弯/稳定', '总分'))
         print('  ' + '-' * 60)
         for r in sorted(results, key=lambda x: -x['sc'])[:6]:
-            print('  %-4d %8.1f %8.1f %6g %9.3f %9.3f %9.1f'
+            print('  %-4d %6.1f %6.1f %4g %6.2f %6.2f %8.3f %8.3f %8.1f'
                   % (1 + results.index(r), r['kl'] / 10.0, r['kc'] / 10.0,
-                     r['kd'],
+                     r['kd'], r['kf'] / 100.0, r['ky'] / 100.0,
                      r['ms']['settle'] if r['ms'] else -1,
                      r['mc']['settle'] if r['mc'] else -1,
                      r['sc']))
 
         best = max(results, key=lambda x: x['sc'])
         print()
-        print('  最优: KP_LN=%.1f  KP_CR=%.1f  KD=%g'
-              % (best['kl'] / 10.0, best['kc'] / 10.0, best['kd']))
+        print('  最优: KP_LN=%.1f  KP_CR=%.1f  KD=%g  FF_KAP=%.2f  KD_YAW=%.2f'
+              % (best['kl'] / 10.0, best['kc'] / 10.0, best['kd'],
+                 best['kf'] / 100.0, best['ky'] / 100.0))
         print('  直线: %s' % show(best['ms']))
         print('  直角: %s' % show(best['mc']))
         print()
         print('  写入命令:')
-        print('    py -3 capture/cmd.py -p %s "T=0,%d" "T=1,%d" "T=2,%d"'
-              % (a.port, best['kl'], best['kc'], best['kd']))
+        print('    py -3 capture/cmd.py -p %s "T=0,%d" "T=1,%d" "T=2,%d" '
+              '"T=13,%d" "T=14,%d"'
+              % (a.port, best['kl'], best['kc'], best['kd'],
+                 best['kf'], best['ky']))
 
         # 把最优参数留在片上
         lk.send_cmd('T=%d,%d' % (T_KP_LN, best['kl']))
         lk.send_cmd('T=%d,%d' % (T_KP_CR, best['kc']))
         lk.send_cmd('T=%d,%d' % (T_KD, best['kd']))
+        lk.send_cmd('T=%d,%d' % (T_FF_KAP, best['kf']))
+        lk.send_cmd('T=%d,%d' % (T_KD_YAW, best['ky']))
         lk.send_cmd('EX')
         print('  已把最优参数写入片上，并退出注入模式。')
 

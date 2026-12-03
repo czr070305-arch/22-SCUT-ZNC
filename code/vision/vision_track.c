@@ -32,6 +32,14 @@ int   g_corner_far_x = 0;
 int   g_look_x = -1;
 int   g_look_y = -1;
 float g_steer_err = 0.0f;
+/* 2026-12-03 前馈解耦：独立暴露给 ctrl.c，不混进 err。
+ * g_steer_slope  近处中心线斜率（px/row），正值 = 线往右走
+ *                 → 车头偏向左侧，需要右打方向
+ * g_steer_corner 折角检测触发的推力（px），符号由 g_corner_dir 决定
+ * 两者都只在本帧 track_steer() 成功时更新；丢线帧保留旧值，与 err 一致。 */
+float g_steer_slope  = 0.0f;
+float g_steer_corner = 0.0f;
+float g_steer_curv   = 0.0f;
 int   g_lost = 0;
 int   g_lost_cnt = 0;
 
@@ -1132,6 +1140,9 @@ void track_steer(void)
         g_look_x = -1;
         g_look_y = -1;
         s_err_lp_ok = 0;
+        g_steer_slope = 0.0f;
+        g_steer_curv  = 0.0f;
+        g_steer_corner = 0.0f;
         return;
     }
 
@@ -1162,10 +1173,13 @@ void track_steer(void)
         g_look_x = -1;
         g_look_y = -1;
         s_err_lp_ok = 0;
+        g_steer_slope = 0.0f;
+        g_steer_curv  = 0.0f;
+        g_steer_corner = 0.0f;
         return;
     }
 
-    /* 前瞻点：优先取 "y0 - CFG_LOOKAHEAD" 附近最近的有效行 */
+    /* 前瞻点：优先取 "y0 - LOOK" 附近最近的有效行 */
     look_y = y0 - (int)tune_get(TUNE_LOOKAHEAD);   /* TRACK 页 LOOK */
     if (look_y < 0) {
         look_y = 0;
@@ -1215,6 +1229,9 @@ void track_steer(void)
     err = dx * CFG_ERR_OFF_W;
 
     /* 近端斜率阻尼：底部往回 14 行内的平均斜率（px / 行） */
+    /* 默认清零：本帧若 span 不足 / gate=0 不能残留上一帧的信号 */
+    g_steer_slope = 0.0f;
+    g_steer_curv  = 0.0f;
     {
         int yn = y0 - 14;
         int yn_used = -1;
@@ -1259,10 +1276,37 @@ void track_steer(void)
                        (CFG_SLOPE_GATE_HI - CFG_SLOPE_GATE_LO);
             }
 
-            if (gate > 0.0f) {
+            /* 2026-12-03 前馈解耦：不再 err += slope*W。
+             * 原因：err 会乘 Kp 和 ERR_LP 低通，把航向误差塞进位置
+             * 误差里，两路无法单独调、也无法单独做速度调度。
+             * 现在只把原始斜率暴露出去，由 ctrl.c 乘 Kp/SLOPE_W 叠加。 */
+
+            /* 近处斜率无条件算出来：SLOPE 前馈要它（过 gate），
+             * 曲率估计也要它（不过 gate，见下）。 */
+            {
+                int span = y0 - yn_used;
+
                 near_slope = (float)(g_mid_line[yn_used] - g_mid_line[y0]) /
-                             (float)(y0 - yn_used);
-                err += near_slope * tune_get(TUNE_SLOPE_W) * gate;
+                             (float)span;
+                g_steer_slope = near_slope * gate;
+
+                /* ---- 曲率代理（2026-12-03）----
+                 * 三点等间距二阶差分：直线时无论车头偏多少，结果都是 0；
+                 * 只有赛道本身弯了才非 0。所以它不需要 gate 保护。
+                 * 单位 px/row^2，正 = 前方右弯。 */
+                {
+                    int y_c = y0 - 2 * span;
+
+                    if ((y_c >= 0) && (g_mid_line[yn_used] >= 0) &&
+                        (g_mid_line[y_c] >= 0)) {
+                        float x_a = (float)g_mid_line[y0];
+                        float x_b = (float)g_mid_line[yn_used];
+                        float x_c = (float)g_mid_line[y_c];
+
+                        g_steer_curv = (x_c - 2.0f * x_b + x_a) /
+                                       ((float)span * (float)span);
+                    }
+                }
             }
         }
     }
@@ -1277,8 +1321,13 @@ void track_steer(void)
      * 用途：车到直角时往往不是正对着横臂（连续直角更明显），
      * 纯巡线算出的 err 偏小，转不过去。这里按折角方向硬加一点。
      * 范围 0~50（TRACK 页 BIAS），建议从 15 起试。 */
+    /* 2026-12-03 前馈解耦：BIAS 不再塞进 err，改为独立通路。
+     * 原来 err 被限幅 ±110、被 ERR_LP 低通，BIAS 加进去会被一起压；
+     * 现在 g_steer_corner 原样带出去，控制层自己乘 KP_VSC 调度。 */
     if ((g_corner_dir != 0) && !g_island_on && !g_exit_active) {
-        err += (float)g_corner_dir * tune_get(TUNE_CORNER_BIAS);
+        g_steer_corner = (float)g_corner_dir;
+    } else {
+        g_steer_corner = 0.0f;
     }
 
     /* ---- 环岛"往弯里推" ----
@@ -1309,6 +1358,9 @@ void track_steer(void)
         g_look_y = -1;
         g_lost = 1;
         s_err_lp_ok = 0;
+        g_steer_slope = 0.0f;
+        g_steer_curv  = 0.0f;
+        g_steer_corner = 0.0f;
         return;
     }
     if (err > 1.0e6f)  { err =  110.0f; }   /* +Inf 或荒谬大值 */
